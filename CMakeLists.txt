@@ -1,0 +1,137 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(
+    MGL3D
+    VERSION 0.1.0
+    DESCRIPTION "Minimal portable OpenGL 3D engine"
+    LANGUAGES C CXX
+)
+
+include(CTest)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+option(MGL3D_BUILD_SAMPLES "Build standalone engine samples" ON)
+option(MGL3D_BUILD_TESTS "Build engine verification targets" ${BUILD_TESTING})
+option(MGL3D_FETCH_DEPENDENCIES "Fetch dependencies unavailable on the host" ON)
+option(MGL3D_USE_SYSTEM_GLFW "Prefer a system GLFW package for native builds" ON)
+option(
+    MGL3D_USE_APPLE_SYSTEM_OPENGL
+    "Use Apple OpenGL symbols for an offline development build instead of generated GLAD"
+    OFF
+)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(MGL3DWarnings)
+include(MGL3DDependencies)
+
+mgl3d_configure_dependencies()
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/mgl3d/version.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/mgl3d/version.hpp"
+    @ONLY
+)
+
+if(EMSCRIPTEN)
+    add_library(mgl3d STATIC)
+else()
+    add_library(mgl3d SHARED)
+endif()
+add_library(MGL3D::mgl3d ALIAS mgl3d)
+
+target_sources(
+    mgl3d
+    PRIVATE
+        src/core/log.cpp
+        src/engine.cpp
+        src/platform/platform.cpp
+        src/render/clear_frame_renderer.cpp
+)
+
+target_compile_features(mgl3d PUBLIC cxx_std_20)
+target_compile_definitions(
+    mgl3d
+    PRIVATE
+        $<$<PLATFORM_ID:Darwin>:GL_SILENCE_DEPRECATION>
+)
+if(NOT EMSCRIPTEN)
+    target_compile_definitions(
+        mgl3d
+        PUBLIC MGL3D_SHARED=1
+        PRIVATE MGL3D_BUILDING_LIBRARY=1
+    )
+endif()
+target_include_directories(
+    mgl3d
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+mgl3d_enable_strict_warnings(mgl3d)
+mgl3d_link_platform_dependencies(mgl3d)
+
+set_target_properties(
+    mgl3d
+    PROPERTIES
+        CXX_EXTENSIONS OFF
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        POSITION_INDEPENDENT_CODE ON
+        VERSION "${PROJECT_VERSION}"
+        SOVERSION "${PROJECT_VERSION_MAJOR}"
+        EXPORT_NAME mgl3d
+)
+
+if(MGL3D_BUILD_SAMPLES)
+    add_subdirectory(apps/engine_smoke)
+endif()
+
+if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
+    add_subdirectory(tests/e0)
+endif()
+
+install(
+    TARGETS mgl3d
+    EXPORT MGL3DTargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+)
+install(
+    DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/mgl3d"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    FILES_MATCHING PATTERN "*.hpp"
+)
+install(
+    FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/mgl3d/version.hpp"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/mgl3d"
+)
+install(
+    EXPORT MGL3DTargets
+    FILE MGL3DTargets.cmake
+    NAMESPACE MGL3D::
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/MGL3D"
+)
+
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/MGL3DConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/MGL3DConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/MGL3D"
+)
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/MGL3DConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+)
+install(
+    FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/MGL3DConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/MGL3DConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/MGL3D"
+)

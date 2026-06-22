@@ -1,0 +1,5 @@
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/MGL3DTargets.cmake")
+check_required_components(MGL3D)
+

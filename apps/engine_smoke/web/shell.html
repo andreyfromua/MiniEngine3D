@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MGL3D Engine Smoke</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #08101d; }
+    main { width: min(96vw, 1280px); }
+    canvas { display: block; width: 100%; aspect-ratio: 16 / 9; background: #09101a; outline: none; }
+    #status { margin: .75rem 0 0; color: #a9bed8; }
+  </style>
+</head>
+<body>
+  <main>
+    <canvas id="canvas" tabindex="0" aria-label="MGL3D engine smoke canvas"></canvas>
+    <p id="status" role="status">Initializing MGL3D…</p>
+  </main>
+  <script>
+    const statusElement = document.querySelector('#status');
+    window.addEventListener('mgl3d-ready', () => { statusElement.textContent = 'MGL3D ready'; });
+    window.addEventListener('mgl3d-complete', () => { statusElement.textContent = 'MGL3D complete'; });
+    var Module = {
+      canvas: document.querySelector('#canvas'),
+      print: (...args) => console.log(...args),
+      printErr: (...args) => console.error(...args)
+    };
+  </script>
+  {{{ SCRIPT }}}
+</body>
+</html>
+

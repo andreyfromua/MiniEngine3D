@@ -43,9 +43,18 @@ add_library(MGL3D::mgl3d ALIAS mgl3d)
 target_sources(
     mgl3d
     PRIVATE
+        # Core
+        src/core/assert.cpp
         src/core/log.cpp
+        src/core/math.cpp
+        # Engine
         src/engine.cpp
+        # Platform
+        src/platform/file_service.cpp
+        src/platform/input.cpp
         src/platform/platform.cpp
+        src/platform/storage.cpp
+        # Renderer
         src/render/clear_frame_renderer.cpp
 )
 
@@ -73,6 +82,7 @@ target_include_directories(
 )
 
 mgl3d_enable_strict_warnings(mgl3d)
+mgl3d_link_math_dependencies(mgl3d)
 mgl3d_link_platform_dependencies(mgl3d)
 
 set_target_properties(
@@ -92,7 +102,11 @@ if(MGL3D_BUILD_SAMPLES)
 endif()
 
 if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
+    if(MGL3D_FETCH_DEPENDENCIES)
+        mgl3d_fetch_test_dependencies()
+    endif()
     add_subdirectory(tests/e0)
+    add_subdirectory(tests/e1)
 endif()
 
 install(

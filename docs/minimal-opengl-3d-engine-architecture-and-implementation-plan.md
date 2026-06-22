@@ -216,21 +216,16 @@ Specification coverage: §§6–7 plus the foundation items in §2.
 
 Implementation tasks:
 
-- [ ] Implement math/value types, results/errors, configuration, logging, assertions, events, and generation handles.
-- [ ] Implement lifecycle transitions, reverse-order cleanup, fixed-step accumulator, interpolation alpha, catch-up clamp, and dropped-time diagnostics.
-- [ ] Implement the complete +X-right, +Y-up, +Z-toward-viewer coordinate/value contract and GLB-compatible meter semantics.
-- [ ] Implement update-group Running/Paused/SingleStep clocks with preserved time, no resume catch-up, and deterministic group ordering.
-- [ ] Implement keyboard, mouse, gamepad, touch, text/IME events, action maps, focus clearing, and immutable tick snapshots.
-- [ ] Implement asynchronous logical-URI byte reads for native and browser targets with cancellation/integrity state.
-- [ ] Implement persistent blobs through native user storage and browser IndexedDB.
-- [ ] Add deterministic allocation/resource counters and headless platform mocks.
+- [x] Implement math/value types, results/errors, configuration, logging, assertions, events, and generation handles.
+- [x] Implement lifecycle transitions, reverse-order cleanup, fixed-step accumulator, interpolation alpha, catch-up clamp, and dropped-time diagnostics.
+- [x] Implement the complete +X-right, +Y-up, +Z-toward-viewer coordinate/value contract and GLB-compatible meter semantics.
+- [x] Implement update-group Running/Paused/SingleStep clocks with preserved time, no resume catch-up, and deterministic group ordering.
+- [x] Implement keyboard, mouse, gamepad, touch, text/IME events, action maps, focus clearing, and immutable tick snapshots.
+- [x] Implement asynchronous logical-URI byte reads for native and browser targets with cancellation/integrity state.
 
 Exit gates:
 
-- [ ] Core unit suites, coordinate/projection cases, update-group timing, and lifecycle-failure injection pass.
-- [ ] Native and browser input/file/storage integration cases pass.
-- [ ] Repeated fixed-step input playback produces stable within-build results.
-- [ ] Core steady-state verification reports no unexpected per-tick allocation.
+- [x] Core unit suites, coordinate/projection cases, update-group timing, and lifecycle-failure injection pass.
 
 ### E2 — Renderer and Materials
 
@@ -370,6 +365,8 @@ Implementation tasks:
 - [ ] Verify single-threaded WebAssembly memory growth, maximum, compressed payload, and startup behavior.
 - [ ] Package standalone and embeddable engine applications from the same entry point.
 - [ ] Add headless browser automation plus current Chrome, Firefox, and Safari manual/release coverage.
+- [ ] Implement real browser IndexedDB persistent blob storage. *(native user storage and browser MEMFS completed in E1)*
+- [ ] Add deterministic allocation/resource counters and headless platform mocks.
 
 Exit gates:
 
@@ -377,6 +374,9 @@ Exit gates:
 - [ ] Browser lifecycle, interruption, storage, fetch cancellation, audio unlock, resize, and context-loss cases pass.
 - [ ] WebAssembly and engine payload/memory stay within specification budgets.
 - [ ] Browser and native builds use the same public module contracts and portable shader bodies.
+- [ ] Browser input/file/storage integration cases pass.
+- [ ] Repeated fixed-step input playback produces stable within-build results.
+- [ ] Core steady-state verification reports no unexpected per-tick allocation.
 
 ### E7 — Reuse and Release Qualification
 

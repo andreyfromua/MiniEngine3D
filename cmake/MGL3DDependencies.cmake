@@ -4,9 +4,40 @@ include(FetchContent)
 
 set(MGL3D_GLFW_VERSION "3.4")
 set(MGL3D_GLAD_VERSION "v2.0.8")
+set(MGL3D_GLM_VERSION "1.0.1")
+set(MGL3D_DOCTEST_VERSION "v2.4.11")
 set(MGL3D_EMSCRIPTEN_VERSION "5.0.3")
 
+function(mgl3d_fetch_common_dependencies)
+    # GLM — private math backend, always fetched regardless of platform
+    set(GLM_ENABLE_CXX_20 ON CACHE BOOL "" FORCE)
+    set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLM_BUILD_INSTALL OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        glm
+        GIT_REPOSITORY https://github.com/g-truc/glm.git
+        GIT_TAG ${MGL3D_GLM_VERSION}
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(glm)
+endfunction()
+
+function(mgl3d_fetch_test_dependencies)
+    # doctest v2.4.11 declares cmake_minimum_required < 3.5; suppress the error.
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+    FetchContent_Declare(
+        doctest
+        GIT_REPOSITORY https://github.com/doctest/doctest.git
+        GIT_TAG ${MGL3D_DOCTEST_VERSION}
+        GIT_SHALLOW TRUE
+        OVERRIDE_FIND_PACKAGE
+    )
+    FetchContent_MakeAvailable(doctest)
+endfunction()
+
 function(mgl3d_configure_dependencies)
+    mgl3d_fetch_common_dependencies()
+
     if(EMSCRIPTEN)
         if(NOT CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL MGL3D_EMSCRIPTEN_VERSION)
             message(
@@ -60,6 +91,10 @@ function(mgl3d_configure_dependencies)
     )
     FetchContent_MakeAvailable(glad)
     glad_add_library(mgl3d_glad STATIC REPRODUCIBLE LOADER API gl:core=3.3)
+endfunction()
+
+function(mgl3d_link_math_dependencies target)
+    target_link_libraries(${target} PRIVATE glm::glm)
 endfunction()
 
 function(mgl3d_link_platform_dependencies target)

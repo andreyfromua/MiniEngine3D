@@ -37,6 +37,6 @@ int main() {
     if (invalid || invalid.code() != mgl3d::StatusCode::invalid_argument) {
         return 3;
     }
-    return engine.state() == mgl3d::EngineState::uninitialized ? 0 : 4;
+    return engine.state() == mgl3d::EngineState::Uninitialized ? 0 : 4;
 }
 

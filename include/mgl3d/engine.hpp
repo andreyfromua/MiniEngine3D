@@ -6,10 +6,21 @@
 
 #include <mgl3d/application.hpp>
 #include <mgl3d/export.hpp>
+#include <mgl3d/file.hpp>
+#include <mgl3d/input.hpp>
 #include <mgl3d/log.hpp>
+#include <mgl3d/math.hpp>
 #include <mgl3d/status.hpp>
+#include <mgl3d/storage.hpp>
+#include <mgl3d/update_group.hpp>
 
 namespace mgl3d {
+
+class Engine;  // forward declaration for EngineServices
+
+// ============================================================
+// ClearColor — default clear color for the primary view
+// ============================================================
 
 struct ClearColor final {
     float red{0.035F};
@@ -17,6 +28,10 @@ struct ClearColor final {
     float blue{0.09F};
     float alpha{1.0F};
 };
+
+// ============================================================
+// EngineConfig — supplied to Engine::initialize()
+// ============================================================
 
 struct EngineConfig final {
     std::string application_name{"MGL3D Application"};
@@ -27,19 +42,66 @@ struct EngineConfig final {
     std::uint64_t maximum_frames{0};
     bool window_visible{true};
     bool vertical_sync{true};
+    bool audio_enabled{true};
+    bool debug_services_enabled{true};
     ClearColor clear_color{};
     Logger* logger{nullptr};
 };
 
+// ============================================================
+// EngineState — observable lifecycle state
+// ============================================================
+
 enum class EngineState {
-    uninitialized,
-    initializing,
-    ready,
-    running,
-    shutting_down,
-    terminated,
-    failed,
+    Uninitialized,
+    Initializing,
+    Ready,
+    Running,
+    Suspended,
+    ShuttingDown,
+    Terminated,
+    Failed,
 };
+
+// ============================================================
+// EngineServices — services the application accesses via
+// the reference delivered to on_initialize / on_fixed_update.
+// ============================================================
+
+class MGL3D_API EngineServices final {
+public:
+    EngineServices(const EngineServices&) = delete;
+    EngineServices& operator=(const EngineServices&) = delete;
+
+    // -- Lifecycle -------------------------------------------
+    void request_exit() noexcept;
+
+    // -- Update groups ---------------------------------------
+
+    // Create a new update group.  Returns a valid handle.
+    [[nodiscard]] UpdateGroupId create_update_group(UpdateGroupConfig config = {});
+
+    // Default group: always exists; created during initialization.
+    [[nodiscard]] UpdateGroupId default_group_id() const noexcept;
+
+    void set_group_state(UpdateGroupId id, UpdateGroupState state) noexcept;
+    [[nodiscard]] UpdateGroupState group_state(UpdateGroupId id) const noexcept;
+    [[nodiscard]] UpdateGroupInfo group_info(UpdateGroupId id) const noexcept;
+
+    // -- Platform services -----------------------------------
+    [[nodiscard]] InputSystem& input() noexcept;
+    [[nodiscard]] FileService& files() noexcept;
+    [[nodiscard]] StorageService& storage() noexcept;
+
+private:
+    friend class Engine;
+    explicit EngineServices(Engine* engine) noexcept : engine_(engine) {}
+    Engine* engine_{nullptr};
+};
+
+// ============================================================
+// Engine — owns the entire runtime lifecycle
+// ============================================================
 
 class MGL3D_API Engine final {
 public:
@@ -57,8 +119,16 @@ public:
 
     [[nodiscard]] EngineState state() const noexcept;
 
-private:
+    // Expose the update-group, input, file, and storage systems directly
+    // for external integration (e.g. test harnesses).
+    [[nodiscard]] InputSystem* input_system() noexcept;
+    [[nodiscard]] FileService* file_service() noexcept;
+    [[nodiscard]] StorageService* storage_service() noexcept;
+
     struct Impl;
+
+private:
+    friend class EngineServices;
     EngineServices services_;
     std::unique_ptr<Impl> impl_;
 };

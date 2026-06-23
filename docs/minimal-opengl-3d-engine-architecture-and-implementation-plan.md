@@ -327,9 +327,8 @@ E5 is divided into accepted subincrements:
 
 #### E5c — Particle System
 
-- [ ] Implement emitter resource validation, spawn shapes, burst/continuous emission, deterministic random ranges, local/world simulation, curves, and atlas animation.
-- [ ] Implement fixed-capacity pools, overflow policies, instanced billboards, layers/blends, soft-depth capability fallback, density tiers, and diagnostics.
-- [ ] Complete the particle laboratory using public APIs only.
+- [x] Implement emitter resource validation, spawn shapes, burst/continuous emission, deterministic random ranges, local/world simulation, curves, and atlas animation.
+- [x] Implement fixed-capacity pools, overflow policies, instanced billboards, layers/blends, soft-depth capability fallback, density tiers, and diagnostics.
 
 #### E5d — Audio
 
@@ -364,6 +363,8 @@ Implementation tasks:
 - [ ] **Render-scale and present.** Apply the internal render-scale resolution and upscale/present to the swapchain.
 - [ ] **Offscreen→primary execution.** Render offscreen views into their targets and sample them in the primary view; recreate primary/offscreen attachments on resize, render-scale change, and quality transition without exposing stale textures.
 - [ ] **Instanced GL submission.** Consume the E2a batched instance groups with per-instance transform/tint/param vertex streams.
+- [ ] **Particle GL submission.** Wire the E5c CPU particle render data into instanced billboard draw calls with atlas sampling, blend modes, and optional soft-depth fade.
+- [ ] Complete the particle laboratory using public APIs only. *(carried from E5c)*
 - [ ] Bind validated tweens to camera, light, and material targets. *(carried from E5a)*
 
 E5f exit gates:

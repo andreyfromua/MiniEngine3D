@@ -51,6 +51,7 @@ struct Engine::Impl final {
     CurveSystem      curve_system{};
     PathSystem       path_system{};
     CollisionSystem2D collision_system_2d{};
+    ParticleSystem    particle_system{};
 
     EngineConfig config{};
     Logger* logger{nullptr};
@@ -109,6 +110,7 @@ struct Engine::Impl final {
             log(LogLevel::fatal, "resource", "E1_RESOURCE_LEAK: renderer GL objects remain live");
         }
 
+        particle_system.shutdown();
         collision_system_2d.shutdown();
         path_system.shutdown();
         curve_system.shutdown();
@@ -212,6 +214,7 @@ struct Engine::Impl final {
         anim_system.update(static_cast<float>(config.fixed_step_seconds));
         const float dt = static_cast<float>(config.fixed_step_seconds);
         curve_system.update_fixed(dt, scene_system);
+        particle_system.update_fixed(dt);
         scene_system.propagate_transforms();
 
         // 5. Build the interpolated render scene
@@ -313,6 +316,9 @@ PathSystem& EngineServices::paths() noexcept {
 }
 CollisionSystem2D& EngineServices::collision2d() noexcept {
     return engine_->impl_->collision_system_2d;
+}
+ParticleSystem& EngineServices::particles() noexcept {
+    return engine_->impl_->particle_system;
 }
 
 // ============================================================
@@ -504,6 +510,9 @@ CollisionSystem2D* Engine::collision_system_2d() noexcept {
 }
 RenderSystem* Engine::render_system() noexcept {
     return impl_ ? &impl_->render_system : nullptr;
+}
+ParticleSystem* Engine::particle_system() noexcept {
+    return impl_ ? &impl_->particle_system : nullptr;
 }
 
 }  // namespace mgl3d

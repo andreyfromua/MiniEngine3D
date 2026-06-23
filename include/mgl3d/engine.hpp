@@ -14,6 +14,7 @@
 #include <mgl3d/input.hpp>
 #include <mgl3d/log.hpp>
 #include <mgl3d/math.hpp>
+#include <mgl3d/particle.hpp>
 #include <mgl3d/path.hpp>
 #include <mgl3d/render.hpp>
 #include <mgl3d/scene.hpp>
@@ -105,6 +106,7 @@ public:
     [[nodiscard]] CurveSystem&      curves()      noexcept;
     [[nodiscard]] PathSystem&       paths()       noexcept;
     [[nodiscard]] CollisionSystem2D& collision2d() noexcept;
+    [[nodiscard]] ParticleSystem&   particles()   noexcept;
 
 private:
     friend class Engine;
@@ -142,6 +144,7 @@ public:
     [[nodiscard]] CurveSystem*       curve_system()          noexcept;
     [[nodiscard]] PathSystem*        path_system()           noexcept;
     [[nodiscard]] CollisionSystem2D* collision_system_2d()   noexcept;
+    [[nodiscard]] ParticleSystem*    particle_system()       noexcept;
 
     // Immutable capability report plus mutable quality state and renderer
     // resource registration (§§8–9, §18.1).  Valid after initialize().

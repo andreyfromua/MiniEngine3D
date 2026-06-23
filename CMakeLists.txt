@@ -70,6 +70,8 @@ target_sources(
         # Path and collision systems (E5b)
         src/path/path_system.cpp
         src/collision/collision_system.cpp
+        # Particle system (E5c)
+        src/particle/particle_system.cpp
 )
 
 target_compile_features(mgl3d PUBLIC cxx_std_20)
@@ -127,6 +129,7 @@ if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
     add_subdirectory(tests/e4)
     add_subdirectory(tests/e5a)
     add_subdirectory(tests/e5b)
+    add_subdirectory(tests/e5c)
 endif()
 
 install(

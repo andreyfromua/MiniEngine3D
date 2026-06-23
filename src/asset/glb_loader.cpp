@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <unordered_set>
 #include <vector>
 
 #include <mgl3d/math.hpp>
@@ -399,10 +400,10 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
             }
             if (n.has_rotation) {
                 mn.rotation = Quat(
-                    n.rotation[3],   // w
                     n.rotation[0],   // x
                     n.rotation[1],   // y
-                    n.rotation[2]);  // z
+                    n.rotation[2],   // z
+                    n.rotation[3]);  // w
             }
             if (n.has_scale) {
                 mn.scale = {n.scale[0], n.scale[1], n.scale[2]};
@@ -641,6 +642,208 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
                 }
             }
             result.resource.lights.push_back(std::move(ml));
+        }
+    }
+
+    // ---- Skins  (§11.1) ----
+    for (std::size_t si = 0; si < data->skins_count; ++si) {
+        const cgltf_skin& skin = data->skins[si];
+        ModelSkin ms;
+        ms.id.local_id     = local_id_counter++;
+        ms.id.type         = SubresourceType::Skin;
+        ms.id.source_index = static_cast<std::uint32_t>(si);
+        ms.id.source_name  = skin.name ? skin.name : "";
+
+        for (cgltf_size ji = 0; ji < skin.joints_count; ++ji) {
+            const cgltf_node* jnode = skin.joints[ji];
+            ModelJoint mj;
+            mj.id.local_id     = local_id_counter++;
+            mj.id.type         = SubresourceType::Node;
+            mj.id.source_index = static_cast<std::uint32_t>(jnode - data->nodes);
+            mj.id.source_name  = jnode->name ? jnode->name : "";
+
+            // Read inverse-bind matrix (column-major MAT4 accessor).
+            if (skin.inverse_bind_matrices) {
+                float m16[16] = {};
+                cgltf_accessor_read_float(skin.inverse_bind_matrices,
+                                          ji, m16, 16);
+                mj.inverse_bind = Mat4{
+                    Vec4{m16[0],  m16[1],  m16[2],  m16[3]},
+                    Vec4{m16[4],  m16[5],  m16[6],  m16[7]},
+                    Vec4{m16[8],  m16[9],  m16[10], m16[11]},
+                    Vec4{m16[12], m16[13], m16[14], m16[15]},
+                };
+            }
+
+            // Find parent within this skin's joint array.
+            mj.parent_joint_index = -1;
+            if (jnode->parent) {
+                for (cgltf_size pji = 0; pji < skin.joints_count; ++pji) {
+                    if (skin.joints[pji] == jnode->parent) {
+                        mj.parent_joint_index = static_cast<std::int32_t>(pji);
+                        break;
+                    }
+                }
+            }
+            ms.joints.push_back(std::move(mj));
+        }
+        result.resource.skins.push_back(std::move(ms));
+    }
+
+    // ---- Animations  (§11.1, §11.6) ----
+    // Build a fast lookup of every node that is a joint in any skin.
+    std::unordered_set<const cgltf_node*> joint_nodes;
+    for (std::size_t si = 0; si < data->skins_count; ++si) {
+        for (cgltf_size ji = 0; ji < data->skins[si].joints_count; ++ji) {
+            joint_nodes.insert(data->skins[si].joints[ji]);
+        }
+    }
+
+    for (std::size_t ai = 0; ai < data->animations_count; ++ai) {
+        const cgltf_animation& anim = data->animations[ai];
+
+        // Build shared sampler table for this animation.
+        std::vector<AnimSampler> samplers;
+        float clip_duration = 0.0f;
+
+        for (cgltf_size si2 = 0; si2 < anim.samplers_count; ++si2) {
+            const cgltf_animation_sampler& s = anim.samplers[si2];
+            AnimSampler samp;
+
+            if (s.interpolation == cgltf_interpolation_type_step) {
+                samp.interpolation = AnimInterpolation::Step;
+            } else if (s.interpolation == cgltf_interpolation_type_cubic_spline) {
+                samp.interpolation = AnimInterpolation::CubicSpline;
+            } else {
+                samp.interpolation = AnimInterpolation::Linear;
+            }
+
+            // Input: time values.
+            const cgltf_accessor* input = s.input;
+            samp.times.resize(input->count);
+            for (cgltf_size ti = 0; ti < input->count; ++ti) {
+                cgltf_accessor_read_float(input, ti, &samp.times[ti], 1);
+            }
+            if (!samp.times.empty()) {
+                clip_duration = std::max(clip_duration, samp.times.back());
+            }
+
+            // Output: packed float values.
+            const cgltf_accessor* output_acc = s.output;
+            std::size_t comps = 1;
+            if (output_acc->type == cgltf_type_vec3)       { comps = 3; }
+            else if (output_acc->type == cgltf_type_vec4)  { comps = 4; }
+
+            samp.values.resize(output_acc->count * comps);
+            for (cgltf_size vi = 0; vi < output_acc->count; ++vi) {
+                cgltf_accessor_read_float(
+                    output_acc, vi,
+                    samp.values.data() + vi * comps,
+                    static_cast<cgltf_size>(comps));
+            }
+
+            samplers.push_back(std::move(samp));
+        }
+
+        // Separate joint-targeting channels from node-targeting channels.
+        bool has_joint_channels = false;
+        bool has_node_channels  = false;
+        for (cgltf_size ci = 0; ci < anim.channels_count; ++ci) {
+            const cgltf_node* tgt = anim.channels[ci].target_node;
+            if (!tgt) { continue; }
+            if (joint_nodes.count(tgt) != 0U) { has_joint_channels = true; }
+            else                               { has_node_channels  = true; }
+        }
+
+        // Skeletal clip — one per skin that has matching channels.
+        if (has_joint_channels) {
+            for (std::size_t si2 = 0; si2 < data->skins_count; ++si2) {
+                const cgltf_skin& skin = data->skins[si2];
+
+                ModelAnimClip clip;
+                clip.id.local_id     = local_id_counter++;
+                clip.id.type         = SubresourceType::AnimationClip;
+                clip.id.source_index = static_cast<std::uint32_t>(ai);
+                clip.id.source_name  = anim.name ? anim.name : "";
+                clip.duration        = clip_duration;
+                clip.skin_index      = static_cast<std::uint32_t>(si2);
+                clip.samplers        = samplers;
+
+                for (cgltf_size ci = 0; ci < anim.channels_count; ++ci) {
+                    const cgltf_animation_channel& ch = anim.channels[ci];
+                    if (!ch.target_node) { continue; }
+
+                    // Map to joint index within this skin.
+                    for (cgltf_size ji = 0; ji < skin.joints_count; ++ji) {
+                        if (skin.joints[ji] != ch.target_node) { continue; }
+
+                        AnimChannelTarget tgt_axis;
+                        switch (ch.target_path) {
+                            case cgltf_animation_path_type_translation:
+                                tgt_axis = AnimChannelTarget::Translation; break;
+                            case cgltf_animation_path_type_rotation:
+                                tgt_axis = AnimChannelTarget::Rotation; break;
+                            case cgltf_animation_path_type_scale:
+                                tgt_axis = AnimChannelTarget::Scale; break;
+                            default: continue;
+                        }
+                        AnimChannel ac;
+                        ac.joint_index   = static_cast<std::uint32_t>(ji);
+                        ac.target        = tgt_axis;
+                        ac.sampler_index =
+                            static_cast<std::uint32_t>(ch.sampler - anim.samplers);
+                        clip.channels.push_back(ac);
+                        break;
+                    }
+                }
+
+                if (!clip.channels.empty()) {
+                    result.resource.anim_clips.push_back(std::move(clip));
+                }
+            }
+        }
+
+        // Transform (node-target) clip.
+        if (has_node_channels) {
+            ModelTransformClip tclip;
+            tclip.id.local_id     = local_id_counter++;
+            tclip.id.type         = SubresourceType::TransformClip;
+            tclip.id.source_index = static_cast<std::uint32_t>(ai);
+            tclip.id.source_name  = anim.name ? anim.name : "";
+            tclip.duration        = clip_duration;
+            tclip.samplers        = samplers;
+
+            for (cgltf_size ci = 0; ci < anim.channels_count; ++ci) {
+                const cgltf_animation_channel& ch = anim.channels[ci];
+                if (!ch.target_node) { continue; }
+                if (joint_nodes.count(ch.target_node) != 0U) { continue; }
+
+                const std::size_t ni =
+                    static_cast<std::size_t>(ch.target_node - data->nodes);
+                if (ni >= node_count || node_index_map[ni] < 0) { continue; }
+
+                AnimChannelTarget tgt_axis;
+                switch (ch.target_path) {
+                    case cgltf_animation_path_type_translation:
+                        tgt_axis = AnimChannelTarget::Translation; break;
+                    case cgltf_animation_path_type_rotation:
+                        tgt_axis = AnimChannelTarget::Rotation; break;
+                    case cgltf_animation_path_type_scale:
+                        tgt_axis = AnimChannelTarget::Scale; break;
+                    default: continue;
+                }
+
+                TransformChannel tc;
+                tc.node_index    = static_cast<std::uint32_t>(node_index_map[ni]);
+                tc.target        = tgt_axis;
+                tc.sampler_index =
+                    static_cast<std::uint32_t>(ch.sampler - anim.samplers);
+                tclip.channels.push_back(tc);
+            }
+
+            if (!tclip.channels.empty()) {
+                result.resource.transform_clips.push_back(std::move(tclip));
+            }
         }
     }
 

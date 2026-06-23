@@ -45,7 +45,10 @@ struct Engine::Impl final {
     InputSystem input_system{};
     FileService file_service{};
     StorageService storage_service{};
-    AssetSystem asset_system{};
+    AssetSystem    asset_system{};
+    AnimatorSystem anim_system{};
+    SceneSystem    scene_system{};
+    CurveSystem    curve_system{};
 
     EngineConfig config{};
     Logger* logger{nullptr};
@@ -104,7 +107,10 @@ struct Engine::Impl final {
             log(LogLevel::fatal, "resource", "E1_RESOURCE_LEAK: renderer GL objects remain live");
         }
 
+        curve_system.shutdown();
+        scene_system.shutdown();
         asset_system.shutdown();
+        anim_system.shutdown();
         storage_service.drain_completions();
         file_service.drain_completions();
 
@@ -199,6 +205,10 @@ struct Engine::Impl final {
         file_service.drain_completions();
         storage_service.drain_completions();
         asset_system.update(render_system);
+        anim_system.update(static_cast<float>(config.fixed_step_seconds));
+        const float dt = static_cast<float>(config.fixed_step_seconds);
+        curve_system.update_fixed(dt, scene_system);
+        scene_system.propagate_transforms();
 
         // 5. Build the interpolated render scene
         // Interpolation alpha is computed per-group; for the default group:
@@ -284,6 +294,15 @@ StorageService& EngineServices::storage() noexcept {
 }
 AssetSystem& EngineServices::assets() noexcept {
     return engine_->impl_->asset_system;
+}
+AnimatorSystem& EngineServices::animators() noexcept {
+    return engine_->impl_->anim_system;
+}
+SceneSystem& EngineServices::scene() noexcept {
+    return engine_->impl_->scene_system;
+}
+CurveSystem& EngineServices::curves() noexcept {
+    return engine_->impl_->curve_system;
 }
 
 // ============================================================
@@ -457,6 +476,15 @@ StorageService* Engine::storage_service() noexcept {
 }
 AssetSystem* Engine::asset_system() noexcept {
     return impl_ ? &impl_->asset_system : nullptr;
+}
+AnimatorSystem* Engine::animator_system() noexcept {
+    return impl_ ? &impl_->anim_system : nullptr;
+}
+SceneSystem* Engine::scene_system() noexcept {
+    return impl_ ? &impl_->scene_system : nullptr;
+}
+CurveSystem* Engine::curve_system() noexcept {
+    return impl_ ? &impl_->curve_system : nullptr;
 }
 RenderSystem* Engine::render_system() noexcept {
     return impl_ ? &impl_->render_system : nullptr;

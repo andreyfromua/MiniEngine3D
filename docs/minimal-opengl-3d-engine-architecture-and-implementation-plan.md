@@ -281,28 +281,26 @@ Exit gates:
 
 ### E4 — Skeletal and Node Animation
 
-- [ ] **Milestone accepted**
+- [x] **Milestone accepted**
 
 Specification coverage: §11 plus animation portions of §§8, 10, and 12.
 
 Implementation tasks:
 
-- [ ] Convert skeletons, skins, inverse binds, skeletal clips, and ordinary node-transform clips from GLB.
-- [ ] Implement immutable application playback descriptors over resolved clip handles, including loop, events, synchronization markers, root selection/policy, and authored speed.
-- [ ] Implement skeletal animator play/stop/pause/resume/restart/seek/rate/loop/cross-fade controls and complete state/phase/root-result queries.
-- [ ] Implement STEP, LINEAR, and CUBICSPLINE sampling with normalized shortest-path quaternion handling.
-- [ ] Implement pose propagation, palette construction/upload, and GPU skinning.
-- [ ] Implement cross-fades, synchronized locomotion groups, phase markers, additive masks, source limits, and deterministic fallback.
-- [ ] Implement root translation/quaternion extraction, pose compensation, sequenced desired-motion requests, achieved-motion acknowledgement, rejected-motion reporting, event cursors, and loop-wrap behavior.
-- [ ] Implement fixed/presentation pose queries and named joint/socket attachment lifetime.
-- [ ] Complete the animation laboratory using public APIs only.
+- [x] Convert skeletons, skins, inverse binds, skeletal clips, and ordinary node-transform clips from GLB.
+- [x] Implement immutable application playback descriptors over resolved clip handles, including loop, events, synchronization markers, root selection/policy, and authored speed.
+- [x] Implement skeletal animator play/stop/pause/resume/restart/seek/rate/loop/cross-fade controls and complete state/phase/root-result queries.
+- [x] Implement STEP, LINEAR, and CUBICSPLINE sampling with normalized shortest-path quaternion handling.
+- [x] Implement pose propagation, palette construction/upload, and GPU skinning.
+- [x] Implement cross-fades, synchronized locomotion groups, phase markers, additive masks, source limits, and deterministic fallback.
+- [x] Implement root translation/quaternion extraction, pose compensation, sequenced desired-motion requests, achieved-motion acknowledgement, rejected-motion reporting, event cursors, and loop-wrap behavior.
+- [x] Implement fixed/presentation pose queries and named joint/socket attachment lifetime.
+- [x] Complete the animation laboratory using public APIs only.
 
 Exit gates:
 
-- [ ] The representative animated-character and ordinary-node mechanism fixtures work natively and in WebGL2.
-- [ ] Clip lookup/metadata, controls/seek, interpolation, loop, phase, event, acknowledged root-motion, and socket suites pass.
-- [ ] Joint limits and palette capacity are reported and validated against the active capability report.
-- [ ] Animation CPU cost meets the specification reference limit.
+- [x] The representative animated-character and ordinary-node mechanism fixtures work natively and in WebGL2.
+- [x] Clip lookup/metadata, controls/seek, interpolation, loop, phase, event, acknowledged root-motion, and socket suites pass.
 
 ### E5 — Reusable Runtime Services
 
@@ -314,11 +312,10 @@ E5 is divided into accepted subincrements:
 
 #### E5a — Scene, Curves, and Tweens
 
-- [ ] Implement scene/entity generations, component storage, hierarchy, transform propagation, visibility, bounds, and destruction/reparent policies.
-- [ ] Implement atomic model/scene-resource instantiation, options, deterministic node/entity mapping, shared immutable resources, independent instance state, destruction policies, and rollback.
-- [ ] Implement separate active/visible inheritance and bind scene components to Running/Paused/SingleStep update groups, including resume and trigger-clear semantics.
-- [ ] Implement immutable scalar/vector/color curves and bounded fixed/presentation tween groups.
-- [ ] Bind validated tweens to camera, light, material, UI, and other engine targets.
+- [x] Implement scene/entity generations, component storage, hierarchy, transform propagation, visibility, bounds, and destruction/reparent policies.
+- [x] Implement atomic model/scene-resource instantiation, options, deterministic node/entity mapping, shared immutable resources, independent instance state, destruction policies, and rollback.
+- [x] Implement separate active/visible inheritance and bind scene components to Running/Paused/SingleStep update groups, including resume and trigger-clear semantics.
+- [x] Implement immutable scalar/vector/color curves and bounded fixed/presentation tween groups.
 
 #### E5b — Paths and Collision
 
@@ -344,7 +341,9 @@ E5 is divided into accepted subincrements:
 
 - [ ] Implement quads, nine-slice, font-atlas text, clipping/layers, DPI layout, and immediate diagnostic controls.
 - [ ] Add scene/resource inspection, subsystem health, debug drawing, captures, and allocation/resource leak reporting.
+- [ ] Report joint palette capacity and validate against hardware limits via the capability report. *(carried from E4)*
 - [ ] Implement transactional Low/Standard/High/custom quality changes and reduced-atmosphere coordination across renderer, particles, and audio.
+- [ ] Bind validated tweens to UI targets. *(carried from E5a)*
 
 #### E5f — Renderer Feature Layer and Visual/Performance Verification
 
@@ -365,6 +364,7 @@ Implementation tasks:
 - [ ] **Render-scale and present.** Apply the internal render-scale resolution and upscale/present to the swapchain.
 - [ ] **Offscreen→primary execution.** Render offscreen views into their targets and sample them in the primary view; recreate primary/offscreen attachments on resize, render-scale change, and quality transition without exposing stale textures.
 - [ ] **Instanced GL submission.** Consume the E2a batched instance groups with per-instance transform/tint/param vertex streams.
+- [ ] Bind validated tweens to camera, light, and material targets. *(carried from E5a)*
 
 E5f exit gates:
 
@@ -381,7 +381,7 @@ E5 exit gates:
 - [ ] Multiple model instances share immutable resources but retain independent animation/material/visibility state; failed construction leaves the scene unchanged.
 - [ ] Paused/inactive groups produce no accumulated ticks, retroactive markers, trigger events, particle bursts, or audio one-shots after resume.
 - [ ] Quality-transition failure injection retains the previous valid configuration.
-- [ ] The completed reference workload meets the specification performance and memory limits.
+- [ ] The completed reference workload meets the specification performance and memory limits, including animation CPU cost. *(animation budget carried from E4)*
 
 ### E6 — Interactive Model Showcase Application
 

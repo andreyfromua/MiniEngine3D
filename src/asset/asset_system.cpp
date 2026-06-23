@@ -59,6 +59,15 @@ SubresourceLookup ModelResource::find_camera(std::string_view name, SubresourceI
 SubresourceLookup ModelResource::find_light(std::string_view name, SubresourceId& out) const {
     return lookup_by_name(lights, name, out);
 }
+SubresourceLookup ModelResource::find_skin(std::string_view name, SubresourceId& out) const {
+    return lookup_by_name(skins, name, out);
+}
+SubresourceLookup ModelResource::find_anim_clip(std::string_view name, SubresourceId& out) const {
+    return lookup_by_name(anim_clips, name, out);
+}
+SubresourceLookup ModelResource::find_transform_clip(std::string_view name, SubresourceId& out) const {
+    return lookup_by_name(transform_clips, name, out);
+}
 
 // ============================================================
 // AssetManifest::Impl  (§10.5)

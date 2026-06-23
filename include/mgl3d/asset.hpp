@@ -144,15 +144,91 @@ struct ModelLight {
 };
 
 // ============================================================
+// Skeletal animation data types  (§11.1, §11.2)
+// ============================================================
+
+// One joint in a skin.  parent_joint_index is within the parent skin's
+// joints array (-1 = root joint).
+struct ModelJoint {
+    SubresourceId id;
+    std::int32_t  parent_joint_index{-1};
+    Mat4          inverse_bind{Mat4::identity()};
+};
+
+// One skin (skeleton) extracted from a GLB.
+struct ModelSkin {
+    SubresourceId           id;
+    std::vector<ModelJoint> joints;
+};
+
+// Channel target axis (translation, rotation, or scale).
+enum class AnimChannelTarget : std::uint8_t {
+    Translation,
+    Rotation,
+    Scale,
+};
+
+// Interpolation method per glTF sampler.
+enum class AnimInterpolation : std::uint8_t {
+    Step,
+    Linear,
+    CubicSpline,
+};
+
+// One glTF animation sampler: time inputs + value outputs (packed floats).
+// For CubicSpline, output count = 3 × key count
+// (in-tangent, value, out-tangent per key).
+struct AnimSampler {
+    AnimInterpolation   interpolation{AnimInterpolation::Linear};
+    std::vector<float>  times;   // keyframe timestamps in seconds
+    std::vector<float>  values;  // packed floats; stride depends on interpolation+target
+};
+
+// One channel targeting a skeleton joint.
+struct AnimChannel {
+    std::uint32_t      joint_index{0};
+    AnimChannelTarget  target{AnimChannelTarget::Translation};
+    std::uint32_t      sampler_index{0};
+};
+
+// Skeletal animation clip extracted from a GLB animation (§11.1).
+// skin_index indexes into ModelResource::skins.
+struct ModelAnimClip {
+    SubresourceId            id;
+    float                    duration{0.0f};
+    std::uint32_t            skin_index{~std::uint32_t{0}};
+    std::vector<AnimSampler> samplers;
+    std::vector<AnimChannel> channels;
+};
+
+// One channel targeting a scene node (non-joint transform animation).
+struct TransformChannel {
+    std::uint32_t      node_index{0};   // index into ModelResource::nodes
+    AnimChannelTarget  target{AnimChannelTarget::Translation};
+    std::uint32_t      sampler_index{0};
+};
+
+// Node-transform animation clip (§11.6).
+struct ModelTransformClip {
+    SubresourceId               id;
+    float                       duration{0.0f};
+    std::vector<AnimSampler>    samplers;
+    std::vector<TransformChannel> channels;
+};
+
+// ============================================================
 // ModelResource — result of a complete GLB load  (§10.2, §10.3)
 // ============================================================
 
 struct MGL3D_API ModelResource {
-    std::vector<ModelNode>      nodes;
-    std::vector<ModelPrimitive> primitives;
-    std::vector<ModelCamera>    cameras;
-    std::vector<ModelLight>     lights;
-    std::vector<TextureHandle>  textures;  // all registered textures in order
+    std::vector<ModelNode>          nodes;
+    std::vector<ModelPrimitive>     primitives;
+    std::vector<ModelCamera>        cameras;
+    std::vector<ModelLight>         lights;
+    std::vector<TextureHandle>      textures;   // all registered textures in order
+    std::vector<ModelSkin>          skins;
+    std::vector<ModelAnimClip>      anim_clips;
+    std::vector<ModelTransformClip> transform_clips;
 
     std::uint64_t cpu_bytes{0};
     std::uint64_t gpu_bytes{0};
@@ -163,6 +239,9 @@ struct MGL3D_API ModelResource {
     [[nodiscard]] SubresourceLookup find_primitive(std::string_view name, SubresourceId& out) const;
     [[nodiscard]] SubresourceLookup find_camera(std::string_view name, SubresourceId& out) const;
     [[nodiscard]] SubresourceLookup find_light(std::string_view name, SubresourceId& out) const;
+    [[nodiscard]] SubresourceLookup find_skin(std::string_view name, SubresourceId& out) const;
+    [[nodiscard]] SubresourceLookup find_anim_clip(std::string_view name, SubresourceId& out) const;
+    [[nodiscard]] SubresourceLookup find_transform_clip(std::string_view name, SubresourceId& out) const;
 };
 
 // ============================================================

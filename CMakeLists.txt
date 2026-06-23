@@ -62,6 +62,11 @@ target_sources(
         # Asset system (E3)
         src/asset/asset_system.cpp
         src/asset/glb_loader.cpp
+        # Animation system (E4)
+        src/animation/animator_system.cpp
+        # Scene and curve systems (E5a)
+        src/scene/scene_system.cpp
+        src/curve/curve_system.cpp
 )
 
 target_compile_features(mgl3d PUBLIC cxx_std_20)
@@ -116,6 +121,8 @@ if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
     add_subdirectory(tests/e1)
     add_subdirectory(tests/e2)
     add_subdirectory(tests/e3)
+    add_subdirectory(tests/e4)
+    add_subdirectory(tests/e5a)
 endif()
 
 install(

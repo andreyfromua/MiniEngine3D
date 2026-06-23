@@ -4,14 +4,17 @@
 #include <memory>
 #include <string>
 
+#include <mgl3d/animation.hpp>
 #include <mgl3d/application.hpp>
 #include <mgl3d/asset.hpp>
+#include <mgl3d/curve.hpp>
 #include <mgl3d/export.hpp>
 #include <mgl3d/file.hpp>
 #include <mgl3d/input.hpp>
 #include <mgl3d/log.hpp>
 #include <mgl3d/math.hpp>
 #include <mgl3d/render.hpp>
+#include <mgl3d/scene.hpp>
 #include <mgl3d/status.hpp>
 #include <mgl3d/storage.hpp>
 #include <mgl3d/update_group.hpp>
@@ -91,10 +94,13 @@ public:
     [[nodiscard]] UpdateGroupInfo group_info(UpdateGroupId id) const noexcept;
 
     // -- Platform services -----------------------------------
-    [[nodiscard]] InputSystem&   input()   noexcept;
-    [[nodiscard]] FileService&   files()   noexcept;
-    [[nodiscard]] StorageService& storage() noexcept;
-    [[nodiscard]] AssetSystem&   assets()  noexcept;
+    [[nodiscard]] InputSystem&    input()     noexcept;
+    [[nodiscard]] FileService&    files()     noexcept;
+    [[nodiscard]] StorageService& storage()   noexcept;
+    [[nodiscard]] AssetSystem&    assets()    noexcept;
+    [[nodiscard]] AnimatorSystem& animators() noexcept;
+    [[nodiscard]] SceneSystem&    scene()     noexcept;
+    [[nodiscard]] CurveSystem&    curves()    noexcept;
 
 private:
     friend class Engine;
@@ -123,10 +129,13 @@ public:
     [[nodiscard]] EngineState state() const noexcept;
 
     // Expose subsystems for external integration (e.g. test harnesses).
-    [[nodiscard]] InputSystem*   input_system()   noexcept;
-    [[nodiscard]] FileService*   file_service()   noexcept;
-    [[nodiscard]] StorageService* storage_service() noexcept;
-    [[nodiscard]] AssetSystem*   asset_system()   noexcept;
+    [[nodiscard]] InputSystem*    input_system()     noexcept;
+    [[nodiscard]] FileService*    file_service()     noexcept;
+    [[nodiscard]] StorageService* storage_service()  noexcept;
+    [[nodiscard]] AssetSystem*    asset_system()     noexcept;
+    [[nodiscard]] AnimatorSystem* animator_system()  noexcept;
+    [[nodiscard]] SceneSystem*    scene_system()     noexcept;
+    [[nodiscard]] CurveSystem*    curve_system()     noexcept;
 
     // Immutable capability report plus mutable quality state and renderer
     // resource registration (§§8–9, §18.1).  Valid after initialize().

@@ -5,6 +5,7 @@
 #include <string>
 
 #include <mgl3d/application.hpp>
+#include <mgl3d/asset.hpp>
 #include <mgl3d/export.hpp>
 #include <mgl3d/file.hpp>
 #include <mgl3d/input.hpp>
@@ -90,9 +91,10 @@ public:
     [[nodiscard]] UpdateGroupInfo group_info(UpdateGroupId id) const noexcept;
 
     // -- Platform services -----------------------------------
-    [[nodiscard]] InputSystem& input() noexcept;
-    [[nodiscard]] FileService& files() noexcept;
+    [[nodiscard]] InputSystem&   input()   noexcept;
+    [[nodiscard]] FileService&   files()   noexcept;
     [[nodiscard]] StorageService& storage() noexcept;
+    [[nodiscard]] AssetSystem&   assets()  noexcept;
 
 private:
     friend class Engine;
@@ -120,11 +122,11 @@ public:
 
     [[nodiscard]] EngineState state() const noexcept;
 
-    // Expose the update-group, input, file, and storage systems directly
-    // for external integration (e.g. test harnesses).
-    [[nodiscard]] InputSystem* input_system() noexcept;
-    [[nodiscard]] FileService* file_service() noexcept;
+    // Expose subsystems for external integration (e.g. test harnesses).
+    [[nodiscard]] InputSystem*   input_system()   noexcept;
+    [[nodiscard]] FileService*   file_service()   noexcept;
     [[nodiscard]] StorageService* storage_service() noexcept;
+    [[nodiscard]] AssetSystem*   asset_system()   noexcept;
 
     // Immutable capability report plus mutable quality state and renderer
     // resource registration (§§8–9, §18.1).  Valid after initialize().

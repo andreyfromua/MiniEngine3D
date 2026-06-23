@@ -2,6 +2,7 @@
 
 #include <mgl3d/application.hpp>
 #include <mgl3d/assert.hpp>
+#include <mgl3d/asset.hpp>
 #include <mgl3d/engine.hpp>
 #include <mgl3d/export.hpp>
 #include <mgl3d/file.hpp>

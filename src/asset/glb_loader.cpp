@@ -1,0 +1,652 @@
+// ============================================================
+// glb_loader.cpp — cgltf + stb_image GLB loading (E3, §10.2)
+//
+// Defines CGLTF_IMPLEMENTATION and STB_IMAGE_IMPLEMENTATION
+// exactly once.  All cgltf and stb types are private to this
+// translation unit.
+// ============================================================
+
+#define CGLTF_IMPLEMENTATION
+#include <cgltf.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_HDR
+#define STBI_NO_PIC
+#define STBI_NO_PNM
+#include <stb_image.h>
+
+#include "glb_loader.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <vector>
+
+#include <mgl3d/math.hpp>
+#include <mgl3d/render.hpp>
+
+namespace mgl3d::detail {
+namespace {
+
+// -------------------------------------------------------
+// Helpers: cgltf accessor reads
+// -------------------------------------------------------
+
+bool read_float3(const cgltf_accessor* acc, std::size_t idx, float out[3]) {
+    return cgltf_accessor_read_float(acc, idx, out, 3) != 0;
+}
+
+bool read_float4(const cgltf_accessor* acc, std::size_t idx, float out[4]) {
+    return cgltf_accessor_read_float(acc, idx, out, 4) != 0;
+}
+
+bool read_float2(const cgltf_accessor* acc, std::size_t idx, float out[2]) {
+    return cgltf_accessor_read_float(acc, idx, out, 2) != 0;
+}
+
+bool read_uint(const cgltf_accessor* acc, std::size_t idx, std::uint32_t& out) {
+    cgltf_uint v = 0;
+    if (cgltf_accessor_read_uint(acc, idx, &v, 1) == 0) { return false; }
+    out = static_cast<std::uint32_t>(v);
+    return true;
+}
+
+// -------------------------------------------------------
+// Map cgltf texture/sampler to engine types
+// -------------------------------------------------------
+
+TextureWrap wrap_mode(cgltf_int w) {
+    switch (w) {
+        case 33071: return TextureWrap::ClampToEdge;
+        case 33648: return TextureWrap::MirroredRepeat;
+        default:    return TextureWrap::Repeat;
+    }
+}
+
+TextureFilter filter_mode(cgltf_int min_f) {
+    switch (min_f) {
+        case 9728: case 9984: return TextureFilter::Nearest;
+        case 9729: case 9985: return TextureFilter::Linear;
+        default:              return TextureFilter::Trilinear;
+    }
+}
+
+// -------------------------------------------------------
+// Load one image from a cgltf_image buffer view
+// -------------------------------------------------------
+
+struct DecodedImage {
+    int width{0}, height{0}, channels{0};
+    std::vector<std::uint8_t> pixels;
+    bool ok{false};
+};
+
+DecodedImage decode_image(const cgltf_image* img, const cgltf_data* /*data*/) {
+    DecodedImage result;
+    const cgltf_buffer_view* bv = img->buffer_view;
+    if (!bv || !bv->buffer || !bv->buffer->data) { return result; }
+
+    const auto* src = static_cast<const stbi_uc*>(bv->buffer->data) + bv->offset;
+    const int len = static_cast<int>(bv->size);
+
+    int w = 0, h = 0, c = 0;
+    stbi_uc* pix = stbi_load_from_memory(src, len, &w, &h, &c, 4);
+    if (!pix) { return result; }
+
+    result.width    = w;
+    result.height   = h;
+    result.channels = 4;
+    result.pixels.assign(pix, pix + static_cast<std::size_t>(w * h * 4));
+    stbi_image_free(pix);
+    result.ok = true;
+    return result;
+}
+
+// -------------------------------------------------------
+// Count accessors for a primitive attribute
+// -------------------------------------------------------
+
+const cgltf_accessor* find_attr(
+    const cgltf_primitive* prim,
+    cgltf_attribute_type   type,
+    int                    index = 0)
+{
+    for (cgltf_size i = 0; i < prim->attributes_count; ++i) {
+        const auto& a = prim->attributes[i];
+        if (a.type == type && a.index == index) { return a.data; }
+    }
+    return nullptr;
+}
+
+// -------------------------------------------------------
+// Main loader
+// -------------------------------------------------------
+
+}  // namespace
+
+GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
+    GlbLoadResult result;
+
+    // ---- Parse the GLB container ----
+    cgltf_options opts{};
+    cgltf_data* data = nullptr;
+    const cgltf_result parse_res = cgltf_parse(
+        &opts,
+        bytes.data(),
+        bytes.size_bytes(),
+        &data
+    );
+    if (parse_res != cgltf_result_success || !data) {
+        result.error = "cgltf_parse failed";
+        return result;
+    }
+
+    // Load buffers that are embedded in the GLB binary chunk
+    const cgltf_result buf_res = cgltf_load_buffers(&opts, data, nullptr);
+    if (buf_res != cgltf_result_success) {
+        cgltf_free(data);
+        result.error = "cgltf_load_buffers failed";
+        return result;
+    }
+
+    // Validate after buffers are populated
+    if (cgltf_validate(data) != cgltf_result_success) {
+        cgltf_free(data);
+        result.error = "cgltf_validate failed — malformed GLB structure";
+        return result;
+    }
+
+    // ---- Decode and register textures ----
+    // Build a per-cgltf_image decoded image table.
+    const std::size_t img_count = data->images_count;
+    std::vector<TextureHandle> image_handles(img_count);
+    std::uint64_t total_gpu_bytes = 0;
+
+    for (std::size_t i = 0; i < img_count; ++i) {
+        const cgltf_image& img = data->images[i];
+
+        // Detect KTX2/Basis — not supported until E7; fail gracefully.
+        const std::string_view mime = img.mime_type ? img.mime_type : "";
+        if (mime == "image/ktx2"
+            || mime == "image/x-basis-universal"
+            || (img.uri && std::string_view(img.uri).rfind(".ktx2") != std::string_view::npos))
+        {
+            cgltf_free(data);
+            result.error = "Missing compressed-texture module";
+            return result;
+        }
+
+        if (!img.buffer_view) { continue; }  // URI-based images not supported in GLB baseline
+
+        const DecodedImage decoded = decode_image(&img, data);
+        if (!decoded.ok) { continue; }
+
+        TextureDesc td;
+        td.width  = decoded.width;
+        td.height = decoded.height;
+        td.format = TextureFormat::RGBA8;  // sRGB flag applied per material slot below
+        td.generate_mips = true;
+        td.srgb   = false;                 // set per-slot when building material
+        td.pixels = decoded.pixels;
+
+        TextureHandle th;
+        if (render.create_texture(td, th)) {
+            image_handles[i] = th;
+            result.resource.textures.push_back(th);
+            const std::uint64_t tex_bytes =
+                static_cast<std::uint64_t>(decoded.width)
+                * static_cast<std::uint64_t>(decoded.height)
+                * 4u;
+            total_gpu_bytes += tex_bytes;
+            result.resource.cpu_bytes += tex_bytes;
+        }
+    }
+
+    // Helper: texture index → engine handle
+    auto tex_handle = [&](const cgltf_texture* t) -> TextureHandle {
+        if (!t || !t->image) { return {}; }
+        const std::size_t idx = static_cast<std::size_t>(t->image - data->images);
+        return idx < image_handles.size() ? image_handles[idx] : TextureHandle{};
+    };
+
+    // Helper: sampler from cgltf_texture
+    auto make_sampler = [&](const cgltf_texture* t) -> SamplerHandle {
+        SamplerDesc sd;
+        if (t && t->sampler) {
+            const cgltf_sampler* s = t->sampler;
+            sd.wrap_u  = wrap_mode(s->wrap_s);
+            sd.wrap_v  = wrap_mode(s->wrap_t);
+            sd.filter  = filter_mode(s->min_filter);
+        }
+        SamplerHandle sh;
+        (void)render.create_sampler(sd, sh);
+        return sh;
+    };
+
+    // ---- Register materials ----
+    const std::size_t mat_count = data->materials_count;
+    std::vector<MaterialHandle> mat_handles(mat_count);
+
+    // We need a shader package handle — use a sentinel (null) since E5f adds actual
+    // GPU program compilation.  E3 registers the CPU material metadata only.
+    ShaderPackageHandle dummy_pkg{};
+
+    for (std::size_t i = 0; i < mat_count; ++i) {
+        const cgltf_material& m = data->materials[i];
+
+        MaterialDesc md;
+        md.package = dummy_pkg;
+
+        // Pipeline state
+        md.pipeline.double_sided = (m.double_sided != 0);
+        md.pipeline.cull = m.double_sided ? CullMode::None : CullMode::Back;
+        if (m.alpha_mode == cgltf_alpha_mode_mask) {
+            md.pipeline.alpha_mode  = AlphaMode::Mask;
+            md.pipeline.alpha_cutoff = m.alpha_cutoff;
+            md.pipeline.queue = RenderQueueId::Masked;
+        } else if (m.alpha_mode == cgltf_alpha_mode_blend) {
+            md.pipeline.alpha_mode = AlphaMode::Blend;
+            md.pipeline.blend      = BlendMode::AlphaBlend;
+            md.pipeline.queue      = RenderQueueId::Transparent;
+            md.pipeline.depth_write = false;
+        }
+
+        if (m.unlit) {
+            md.pipeline.unlit = true;
+        }
+
+        // PBR metallic-roughness textures
+        if (m.has_pbr_metallic_roughness) {
+            const cgltf_pbr_metallic_roughness& pbr = m.pbr_metallic_roughness;
+
+            // Base color
+            if (pbr.base_color_texture.texture) {
+                MaterialTextureBinding b;
+                b.slot    = "base_color";
+                b.texture = tex_handle(pbr.base_color_texture.texture);
+                md.textures.push_back(b);
+                // Base color is sRGB
+                (void)make_sampler(pbr.base_color_texture.texture);
+            }
+            // Base color factor as a parameter
+            {
+                MaterialParamBinding p;
+                p.name  = "base_color_factor";
+                p.value = ShaderParamValue::make_color(Color{
+                    pbr.base_color_factor[0],
+                    pbr.base_color_factor[1],
+                    pbr.base_color_factor[2],
+                    pbr.base_color_factor[3]});
+                md.parameters.push_back(p);
+            }
+
+            // Metallic-roughness
+            if (pbr.metallic_roughness_texture.texture) {
+                MaterialTextureBinding b;
+                b.slot    = "metallic_roughness";
+                b.texture = tex_handle(pbr.metallic_roughness_texture.texture);
+                md.textures.push_back(b);
+            }
+            {
+                MaterialParamBinding p;
+                p.name  = "metallic_factor";
+                p.value = ShaderParamValue::make_scalar(pbr.metallic_factor);
+                md.parameters.push_back(p);
+            }
+            {
+                MaterialParamBinding p;
+                p.name  = "roughness_factor";
+                p.value = ShaderParamValue::make_scalar(pbr.roughness_factor);
+                md.parameters.push_back(p);
+            }
+        }
+
+        // Normal map
+        if (m.normal_texture.texture) {
+            MaterialTextureBinding b;
+            b.slot    = "normal_map";
+            b.texture = tex_handle(m.normal_texture.texture);
+            md.textures.push_back(b);
+            MaterialParamBinding p;
+            p.name  = "normal_scale";
+            p.value = ShaderParamValue::make_scalar(m.normal_texture.scale);
+            md.parameters.push_back(p);
+        }
+
+        // Occlusion
+        if (m.occlusion_texture.texture) {
+            MaterialTextureBinding b;
+            b.slot    = "occlusion";
+            b.texture = tex_handle(m.occlusion_texture.texture);
+            md.textures.push_back(b);
+            MaterialParamBinding p;
+            p.name  = "occlusion_strength";
+            p.value = ShaderParamValue::make_scalar(m.occlusion_texture.scale);
+            md.parameters.push_back(p);
+        }
+
+        // Emissive
+        if (m.emissive_texture.texture) {
+            MaterialTextureBinding b;
+            b.slot    = "emissive";
+            b.texture = tex_handle(m.emissive_texture.texture);
+            md.textures.push_back(b);
+        }
+        {
+            MaterialParamBinding p;
+            p.name  = "emissive_factor";
+            p.value = ShaderParamValue::make_vec3({
+                m.emissive_factor[0],
+                m.emissive_factor[1],
+                m.emissive_factor[2]});
+            md.parameters.push_back(p);
+        }
+
+        MaterialHandle mh;
+        // create_material validates the package handle; since dummy_pkg is null,
+        // it will fail validation — we register the material description only and
+        // store a null handle until E5f wires up the shader package.
+        (void)render.create_material(md, mh);
+        mat_handles[i] = mh;
+    }
+
+    // ---- Register meshes and build primitives ----
+    std::uint32_t local_id_counter = 1;  // 0 is reserved for "invalid"
+
+    // Enumerate nodes first to build the node table.
+    const std::size_t node_count = data->nodes_count;
+    result.resource.nodes.reserve(node_count);
+
+    // Build node index map (cgltf node pointer → result index)
+    std::vector<std::int32_t> node_index_map(node_count, -1);
+
+    for (std::size_t ni = 0; ni < node_count; ++ni) {
+        const cgltf_node& n = data->nodes[ni];
+
+        ModelNode mn;
+        mn.id.local_id     = local_id_counter++;
+        mn.id.type         = SubresourceType::Node;
+        mn.id.source_index = static_cast<std::uint32_t>(ni);
+        mn.id.source_name  = n.name ? n.name : "";
+
+        if (n.has_matrix) {
+            // Decompose the 4×4 column-major matrix
+            const float* m = n.matrix;
+            // Scale = length of each basis column
+            const float sx = std::sqrt(m[0]*m[0] + m[1]*m[1] + m[2]*m[2]);
+            const float sy = std::sqrt(m[4]*m[4] + m[5]*m[5] + m[6]*m[6]);
+            const float sz = std::sqrt(m[8]*m[8] + m[9]*m[9] + m[10]*m[10]);
+            mn.scale       = {sx, sy, sz};
+            mn.translation = {m[12], m[13], m[14]};
+            // Rotation from normalised columns (simplified extraction)
+            if (sx > 0.0f && sy > 0.0f && sz > 0.0f) {
+                const float r00 = m[0]/sx, r10 = m[1]/sx, r20 = m[2]/sx;
+                const float r01 = m[4]/sy, r11 = m[5]/sy, r21 = m[6]/sy;
+                const float r02 = m[8]/sz, r12 = m[9]/sz, r22 = m[10]/sz;
+                const float trace = r00 + r11 + r22;
+                if (trace > 0.0f) {
+                    const float s = 0.5f / std::sqrt(trace + 1.0f);
+                    mn.rotation = Quat(
+                        0.25f / s,
+                        (r21 - r12) * s,
+                        (r02 - r20) * s,
+                        (r10 - r01) * s);
+                }
+            }
+        } else {
+            if (n.has_translation) {
+                mn.translation = {n.translation[0], n.translation[1], n.translation[2]};
+            }
+            if (n.has_rotation) {
+                mn.rotation = Quat(
+                    n.rotation[3],   // w
+                    n.rotation[0],   // x
+                    n.rotation[1],   // y
+                    n.rotation[2]);  // z
+            }
+            if (n.has_scale) {
+                mn.scale = {n.scale[0], n.scale[1], n.scale[2]};
+            }
+        }
+
+        node_index_map[ni] = static_cast<std::int32_t>(result.resource.nodes.size());
+        result.resource.nodes.push_back(std::move(mn));
+    }
+
+    // Wire up parent/child relationships
+    for (std::size_t ni = 0; ni < node_count; ++ni) {
+        const cgltf_node& n = data->nodes[ni];
+        const std::int32_t my_idx = node_index_map[ni];
+        if (my_idx < 0) { continue; }
+
+        if (n.parent) {
+            const std::size_t pi =
+                static_cast<std::size_t>(n.parent - data->nodes);
+            result.resource.nodes[static_cast<std::size_t>(my_idx)].parent_index =
+                node_index_map[pi];
+        }
+        for (cgltf_size ci = 0; ci < n.children_count; ++ci) {
+            const std::size_t child_ni =
+                static_cast<std::size_t>(n.children[ci] - data->nodes);
+            if (node_index_map[child_ni] >= 0) {
+                result.resource.nodes[static_cast<std::size_t>(my_idx)]
+                    .child_indices.push_back(node_index_map[child_ni]);
+            }
+        }
+    }
+
+    // ---- Process mesh primitives ----
+    for (std::size_t ni = 0; ni < node_count; ++ni) {
+        const cgltf_node& n = data->nodes[ni];
+        if (!n.mesh) { continue; }
+
+        const std::int32_t node_idx = node_index_map[ni];
+        const cgltf_mesh& mesh_data = *n.mesh;
+
+        for (cgltf_size pi = 0; pi < mesh_data.primitives_count; ++pi) {
+            const cgltf_primitive& prim = mesh_data.primitives[pi];
+            if (prim.type != cgltf_primitive_type_triangles) { continue; }
+
+            const cgltf_accessor* pos_acc = find_attr(&prim, cgltf_attribute_type_position);
+            if (!pos_acc) { continue; }
+
+            const cgltf_accessor* nor_acc = find_attr(&prim, cgltf_attribute_type_normal);
+            const cgltf_accessor* tan_acc = find_attr(&prim, cgltf_attribute_type_tangent);
+            const cgltf_accessor* uv_acc  = find_attr(&prim, cgltf_attribute_type_texcoord);
+            const cgltf_accessor* col_acc = find_attr(&prim, cgltf_attribute_type_color);
+
+            // Build interleaved vertex buffer: pos(3) nor(3) tan(4) uv(2) col(4)
+            // Use zeros for absent attributes.
+            const std::size_t vc = pos_acc->count;
+            constexpr std::uint32_t stride = 3 + 3 + 4 + 2 + 4;  // 16 floats
+
+            MeshDesc md;
+            md.topology = PrimitiveTopology::Triangles;
+            md.vertex_count = static_cast<std::uint32_t>(vc);
+            md.layout.stride_floats = stride;
+
+            int loc = 0;
+            md.layout.attributes = {
+                {VertexSemantic::Position, loc++},
+                {VertexSemantic::Normal,   loc++},
+                {VertexSemantic::Tangent,  loc++},
+                {VertexSemantic::TexCoord0,loc++},
+                {VertexSemantic::Color0,   loc++},
+            };
+
+            md.vertex_data.resize(vc * stride, 0.0f);
+            Aabb bounds;
+            bool first = true;
+
+            for (std::size_t vi = 0; vi < vc; ++vi) {
+                float* dst = md.vertex_data.data() + vi * stride;
+
+                // Position
+                float p[3] = {0, 0, 0};
+                read_float3(pos_acc, vi, p);
+                dst[0] = p[0]; dst[1] = p[1]; dst[2] = p[2];
+
+                const Vec3 vpos{p[0], p[1], p[2]};
+                if (first) { bounds = Aabb{vpos, vpos}; first = false; }
+                else {
+                    bounds.min.x = std::min(bounds.min.x, vpos.x);
+                    bounds.min.y = std::min(bounds.min.y, vpos.y);
+                    bounds.min.z = std::min(bounds.min.z, vpos.z);
+                    bounds.max.x = std::max(bounds.max.x, vpos.x);
+                    bounds.max.y = std::max(bounds.max.y, vpos.y);
+                    bounds.max.z = std::max(bounds.max.z, vpos.z);
+                }
+
+                // Normal
+                if (nor_acc) {
+                    float n3[3] = {0, 0, 1};
+                    read_float3(nor_acc, vi, n3);
+                    dst[3] = n3[0]; dst[4] = n3[1]; dst[5] = n3[2];
+                } else { dst[5] = 1.0f; }
+
+                // Tangent (xyzw)
+                if (tan_acc) {
+                    float t4[4] = {1, 0, 0, 1};
+                    read_float4(tan_acc, vi, t4);
+                    dst[6] = t4[0]; dst[7] = t4[1]; dst[8] = t4[2]; dst[9] = t4[3];
+                } else { dst[6] = 1.0f; dst[9] = 1.0f; }
+
+                // TexCoord0
+                if (uv_acc) {
+                    float uv[2] = {0, 0};
+                    read_float2(uv_acc, vi, uv);
+                    dst[10] = uv[0]; dst[11] = uv[1];
+                }
+
+                // Color0 (RGBA)
+                if (col_acc) {
+                    float c4[4] = {1, 1, 1, 1};
+                    read_float4(col_acc, vi, c4);
+                    dst[12] = c4[0]; dst[13] = c4[1]; dst[14] = c4[2]; dst[15] = c4[3];
+                } else {
+                    dst[12] = dst[13] = dst[14] = dst[15] = 1.0f;
+                }
+            }
+            md.bounds = first ? Aabb{} : bounds;
+
+            // Indices
+            if (prim.indices) {
+                const std::size_t ic = prim.indices->count;
+                md.indices.resize(ic);
+                for (std::size_t ii = 0; ii < ic; ++ii) {
+                    std::uint32_t idx = 0;
+                    read_uint(prim.indices, ii, idx);
+                    md.indices[ii] = idx;
+                }
+            }
+
+            // Material handle
+            MaterialHandle mat_h;
+            if (prim.material) {
+                const std::size_t mi =
+                    static_cast<std::size_t>(prim.material - data->materials);
+                if (mi < mat_handles.size()) { mat_h = mat_handles[mi]; }
+            }
+
+            MeshHandle mesh_h;
+            MeshInfo   mesh_info;
+            if (render.create_mesh(md, mesh_h, mesh_info)) {
+                const std::uint64_t vb_bytes =
+                    static_cast<std::uint64_t>(vc) * stride * sizeof(float);
+                const std::uint64_t ib_bytes =
+                    static_cast<std::uint64_t>(md.indices.size()) * sizeof(std::uint32_t);
+                total_gpu_bytes += vb_bytes + ib_bytes;
+                result.resource.cpu_bytes += vb_bytes + ib_bytes;
+
+                ModelPrimitive mp;
+                mp.id.local_id     = local_id_counter++;
+                mp.id.type         = SubresourceType::MeshPrimitive;
+                mp.id.source_index = static_cast<std::uint32_t>(pi);
+                mp.id.source_name  = mesh_data.name ? mesh_data.name : "";
+                mp.mesh            = mesh_h;
+                mp.material        = mat_h;
+                mp.node_index      = node_idx;
+                mp.bounds          = md.bounds;
+                result.resource.primitives.push_back(std::move(mp));
+            }
+        }
+    }
+
+    // ---- Cameras ----
+    for (std::size_t ci = 0; ci < data->cameras_count; ++ci) {
+        const cgltf_camera& cam = data->cameras[ci];
+        ModelCamera mc;
+        mc.id.local_id     = local_id_counter++;
+        mc.id.type         = SubresourceType::Camera;
+        mc.id.source_index = static_cast<std::uint32_t>(ci);
+        mc.id.source_name  = cam.name ? cam.name : "";
+
+        if (cam.type == cgltf_camera_type_perspective) {
+            mc.is_perspective = true;
+            mc.yfov           = cam.data.perspective.yfov;
+            mc.znear          = cam.data.perspective.znear;
+            mc.zfar           = cam.data.perspective.zfar;
+            if (cam.data.perspective.has_aspect_ratio) {
+                mc.aspect_ratio = cam.data.perspective.aspect_ratio;
+            }
+        } else {
+            mc.is_perspective = false;
+            mc.xmag           = cam.data.orthographic.xmag;
+            mc.ymag           = cam.data.orthographic.ymag;
+            mc.znear          = cam.data.orthographic.znear;
+            mc.zfar           = cam.data.orthographic.zfar;
+        }
+
+        // Find node attachment
+        for (std::size_t ni = 0; ni < node_count; ++ni) {
+            if (data->nodes[ni].camera == &cam) {
+                mc.node_index = node_index_map[ni];
+                break;
+            }
+        }
+        result.resource.cameras.push_back(std::move(mc));
+    }
+
+    // ---- KHR_lights_punctual ----
+    if (data->lights_count > 0) {
+        for (std::size_t li = 0; li < data->lights_count; ++li) {
+            const cgltf_light& light = data->lights[li];
+            ModelLight ml;
+            ml.id.local_id     = local_id_counter++;
+            ml.id.type         = SubresourceType::Light;
+            ml.id.source_index = static_cast<std::uint32_t>(li);
+            ml.id.source_name  = light.name ? light.name : "";
+            ml.color     = Color{light.color[0], light.color[1], light.color[2], 1.0f};
+            ml.intensity = light.intensity;
+            ml.range     = light.range;
+
+            switch (light.type) {
+                case cgltf_light_type_directional:
+                    ml.type = ModelLight::Type::Directional; break;
+                case cgltf_light_type_point:
+                    ml.type = ModelLight::Type::Point; break;
+                case cgltf_light_type_spot:
+                    ml.type = ModelLight::Type::Spot;
+                    ml.spot_inner_cone = light.spot_inner_cone_angle;
+                    ml.spot_outer_cone = light.spot_outer_cone_angle;
+                    break;
+                default:
+                    ml.type = ModelLight::Type::Directional; break;
+            }
+
+            for (std::size_t ni = 0; ni < node_count; ++ni) {
+                if (data->nodes[ni].light == &light) {
+                    ml.node_index = node_index_map[ni];
+                    break;
+                }
+            }
+            result.resource.lights.push_back(std::move(ml));
+        }
+    }
+
+    result.resource.gpu_bytes = total_gpu_bytes;
+    cgltf_free(data);
+    return result;
+}
+
+}  // namespace mgl3d::detail

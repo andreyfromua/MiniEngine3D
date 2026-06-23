@@ -1,10 +1,29 @@
 # Minimal High-Performance Multi-Purpose OpenGL 3D Engine Specification
 
-This document is the authoritative specification for a small, high-performance, multi-purpose, reusable C++ 3D engine. The engine is designed as an independent foundation for multiple small 2D, 2.5D, and 3D applications.
+## Introduction
 
-The engine is a first-class project deliverable. It is application-agnostic, compiles as a separate library, and supports small 2D, 2.5D, and 3D applications through a reusable public API.
+This document is the authoritative specification for a small, high-performance, multi-purpose, reusable C++ 3D engine — an independent runtime library intended as the foundation for small 2D, 2.5D, and 3D real-time applications. It defines what the engine must do, where its boundaries lie, and what any conforming implementation is expected to deliver. Architecture realization, milestone sequencing, testing, and release evidence are covered separately in the [Engine Architecture and Implementation Plan](minimal-opengl-3d-engine-architecture-and-implementation-plan.md).
 
-Architecture realization, implementation sequencing, milestones, testing, continuous integration, and release evidence are defined separately in the [Engine Architecture and Implementation Plan](minimal-opengl-3d-engine-architecture-and-implementation-plan.md).
+The engine targets OpenGL 3.3 Core Profile natively and compiles to WebAssembly/WebGL2 via Emscripten from the same codebase. It runs on a deterministic fixed-step simulation clock with render interpolation, delivers input as immutable per-tick snapshots, and maintains allocation-free steady-state hot paths. Its capabilities span a PBR forward renderer with shadow mapping and post-processing; runtime GLB asset loading; a scene graph with skeletal animation, spline paths, and 2D collision; spatial audio; particles; screen-space UI; and a built-in diagnostic layer — all observable in debug builds without release overhead.
+
+Being application-agnostic, the engine carries no domain model or game rules. A 2D game uses the orthographic camera and instanced sprite renderer; a 2.5D title layers billboards over a perspective view; a full 3D scene brings in GLB models, skeletal characters, dynamic lights, and a post-process stack — all through the same public API and the same CMake toolchain for both native and browser targets.
+
+**What the engine covers:**
+
+| Responsibility | Engine coverage |
+| --- | --- |
+| **Rendering** | PBR forward renderer; opaque, masked, and transparent queues; GPU instancing and skeletal skinning; directional shadow maps; offscreen render targets; post-processing (fog, color grading, bloom-like glow, vignette, FXAA). |
+| **Physics simulation** | 2D collision primitives, layer masks, one-way surfaces, ray casts, sweeps, triggers, broad phase, and a kinematic sweep-and-slide character controller. Rigid-body dynamics and fluid simulation are out of scope. |
+| **Scene management** | Entity/component scene graph; parent/child transforms; cameras; update groups with independent clocks, pause, and single-step; visibility and bounds. |
+| **Input handling** | Keyboard, mouse, gamepad, touch, and text/IME events; named action bindings; focus clearing; immutable per-tick snapshots. |
+| **Animation** | Skeletal clips (STEP/LINEAR/CUBICSPLINE); cross-fades; locomotion blending; additive masked layers; root-motion extraction; spline-path followers; curves and tweens. |
+| **Audio** | WAV/OGG playback; streamed music with gapless and loop-point support; 3D distance attenuation; bus mixing; browser audio-unlock handling. |
+| **Game logic / scripting** | Out of scope — domain rules, progression, and behavior belong to the host application. |
+| **Asset management** | Runtime GLB loading; typed asset states; dependency-aware cache; async GPU upload; cancellable grouped load sessions with aggregate progress. |
+| **UI rendering** | Screen-space quads, nine-slice panels, baked-font text, clipping, layering, and DPI-aware layout; separate from 3D scene rendering. |
+| **Profiling and diagnostics** | Per-frame counters for draws, triangles, state changes, memory, animations, collision, and allocations; debug drawing for bounds, skeletons, colliders, lights, and paths; standalone laboratory applications for animation, collision, particles, and shader validation. |
+| **Networking** | Out of scope. |
+| **Platform abstraction** | Native (macOS, Ubuntu, Windows) via OpenGL 3.3 + GLFW; browser via Emscripten/WebGL2 — same public API and CMake toolchain for both targets. |
 
 ## 0. Requirement Language and Baseline
 

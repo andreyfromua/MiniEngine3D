@@ -7,6 +7,54 @@ set(MGL3D_GLAD_VERSION "v2.0.8")
 set(MGL3D_GLM_VERSION "1.0.1")
 set(MGL3D_DOCTEST_VERSION "v2.4.11")
 set(MGL3D_EMSCRIPTEN_VERSION "5.0.3")
+set(MGL3D_CGLTF_VERSION "v1.14")
+set(MGL3D_STB_COMMIT "ae721c50eaf761660b4f90cc590453cdb0c2acd0")  # pinned stable
+set(MGL3D_JSON_VERSION "v3.11.3")
+
+function(mgl3d_fetch_asset_dependencies)
+    # cgltf — single-header GLB/glTF parser; no CMakeLists.txt in v1.14
+    FetchContent_Declare(
+        cgltf
+        GIT_REPOSITORY https://github.com/jkuhlmann/cgltf.git
+        GIT_TAG        ${MGL3D_CGLTF_VERSION}
+        GIT_SHALLOW    FALSE
+    )
+    FetchContent_GetProperties(cgltf)
+    if(NOT cgltf_POPULATED)
+        FetchContent_Populate(cgltf)
+    endif()
+    add_library(mgl3d_cgltf INTERFACE)
+    target_include_directories(mgl3d_cgltf SYSTEM INTERFACE "${cgltf_SOURCE_DIR}")
+
+    # stb — single-header image decoder (stb_image.h); no CMakeLists.txt
+    FetchContent_Declare(
+        stb
+        GIT_REPOSITORY https://github.com/nothings/stb.git
+        GIT_TAG        ${MGL3D_STB_COMMIT}
+        GIT_SHALLOW    FALSE
+    )
+    FetchContent_GetProperties(stb)
+    if(NOT stb_POPULATED)
+        FetchContent_Populate(stb)
+    endif()
+    add_library(mgl3d_stb INTERFACE)
+    target_include_directories(mgl3d_stb SYSTEM INTERFACE "${stb_SOURCE_DIR}")
+
+    # nlohmann/json — header-only JSON parser used for asset manifests
+    set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+    set(JSON_Install OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        nlohmann_json
+        GIT_REPOSITORY https://github.com/nlohmann/json.git
+        GIT_TAG        ${MGL3D_JSON_VERSION}
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(nlohmann_json)
+endfunction()
+
+function(mgl3d_link_asset_dependencies target)
+    target_link_libraries(${target} PRIVATE mgl3d_cgltf mgl3d_stb nlohmann_json::nlohmann_json)
+endfunction()
 
 function(mgl3d_fetch_common_dependencies)
     # GLM — private math backend, always fetched regardless of platform
@@ -37,6 +85,7 @@ endfunction()
 
 function(mgl3d_configure_dependencies)
     mgl3d_fetch_common_dependencies()
+    mgl3d_fetch_asset_dependencies()
 
     if(EMSCRIPTEN)
         if(NOT CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL MGL3D_EMSCRIPTEN_VERSION)

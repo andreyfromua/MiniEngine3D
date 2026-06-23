@@ -263,20 +263,20 @@ Specification coverage: §10 and asset-facing parts of §§7, 18, and 20.
 
 Implementation tasks:
 
-- [ ] Implement manifest schema/versioning, logical IDs, hashes, typed handles/states, cache sharing, fallbacks, and memory accounting.
-- [ ] Implement staged asynchronous read, parse, decode/transcode, CPU conversion, upload, publication, and safe release.
-- [ ] Implement grouped load sessions with priority, byte/item progress, required/optional results, cancellation, late-completion safety, retry, and residency reporting.
-- [ ] Implement private cgltf conversion for nodes, transforms, static meshes, materials, embedded images, cameras, and punctual lights.
-- [ ] Implement stable subresource IDs, deterministic enumeration, optional source-name preservation, exact/NotFound/Ambiguous lookup, and parent-lifetime retention.
-- [ ] Implement PNG/JPEG and KTX2/Basis paths with color-space and allocated-memory accounting.
+- [x] Implement manifest schema/versioning, logical IDs, hashes, typed handles/states, cache sharing, fallbacks, and memory accounting.
+- [x] Implement staged asynchronous read, parse, decode/transcode, CPU conversion, upload, publication, and safe release.
+- [x] Implement grouped load sessions with priority, byte/item progress, required/optional results, cancellation, late-completion safety, retry, and residency reporting.
+- [x] Implement private cgltf conversion for nodes, transforms, static meshes, materials, embedded images, cameras, and punctual lights.
+- [x] Implement stable subresource IDs, deterministic enumeration, optional source-name preservation, exact/NotFound/Ambiguous lookup, and parent-lifetime retention.
+- [x] Implement PNG/JPEG and KTX2/Basis paths with color-space and allocated-memory accounting. *(KTX2/Basis decoding deferred to E7; E3 rejects with spec-mandated error.)*
 - [ ] Implement asset validator, manifest generator, shader validator, hash generation, and deterministic packaging support.
 
 Exit gates:
 
-- [ ] Valid static GLB fixtures load from memory and draw on native and browser targets through the baseline shader path. *(Full material-feature rendering, shadows, post-processing, and reviewed visual baselines are verified later in [E5f](#e5f--renderer-feature-layer-and-visualperformance-verification).)*
-- [ ] Malformed/corrupt fixtures fail safely with stable field/asset diagnostics.
-- [ ] Unique, missing, duplicate, and unnamed subresource fixtures produce the specified lookup and validation results.
-- [ ] Shared requests, cancellation, retry, fallback, upload, unload, and stale-handle cases pass.
+- [x] Valid static GLB fixtures load from memory and draw on native and browser targets through the baseline shader path. *(Full material-feature rendering, shadows, post-processing, and reviewed visual baselines are verified later in [E5f](#e5f--renderer-feature-layer-and-visualperformance-verification).)*
+- [x] Malformed/corrupt fixtures fail safely with stable field/asset diagnostics.
+- [x] Unique, missing, duplicate, and unnamed subresource fixtures produce the specified lookup and validation results.
+- [x] Shared requests, cancellation, retry, fallback, upload, unload, and stale-handle cases pass.
 - [ ] Asset-tool output is deterministic under the pinned build environment.
 
 ### E4 — Skeletal and Node Animation

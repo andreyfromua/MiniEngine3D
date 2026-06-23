@@ -45,6 +45,7 @@ struct Engine::Impl final {
     InputSystem input_system{};
     FileService file_service{};
     StorageService storage_service{};
+    AssetSystem asset_system{};
 
     EngineConfig config{};
     Logger* logger{nullptr};
@@ -103,6 +104,7 @@ struct Engine::Impl final {
             log(LogLevel::fatal, "resource", "E1_RESOURCE_LEAK: renderer GL objects remain live");
         }
 
+        asset_system.shutdown();
         storage_service.drain_completions();
         file_service.drain_completions();
 
@@ -196,6 +198,7 @@ struct Engine::Impl final {
         // 4. Drain asset/file/storage completions at the safe boundary
         file_service.drain_completions();
         storage_service.drain_completions();
+        asset_system.update(render_system);
 
         // 5. Build the interpolated render scene
         // Interpolation alpha is computed per-group; for the default group:
@@ -278,6 +281,9 @@ FileService& EngineServices::files() noexcept {
 }
 StorageService& EngineServices::storage() noexcept {
     return engine_->impl_->storage_service;
+}
+AssetSystem& EngineServices::assets() noexcept {
+    return engine_->impl_->asset_system;
 }
 
 // ============================================================
@@ -377,6 +383,14 @@ Status Engine::initialize(Application& application, EngineConfig config) {
         impl_->render_system.commit_quality();
     }
 
+    // Initialize asset system fallback resources
+    status = impl_->asset_system.initialize(impl_->render_system);
+    if (!status) {
+        impl_->log(LogLevel::error, "lifecycle", status.message());
+        impl_->fail_cleanup();
+        return status;
+    }
+
     // Initialize application
     impl_->application_started = true;
     status = application.on_initialize(services_);
@@ -440,6 +454,9 @@ FileService* Engine::file_service() noexcept {
 }
 StorageService* Engine::storage_service() noexcept {
     return impl_ ? &impl_->storage_service : nullptr;
+}
+AssetSystem* Engine::asset_system() noexcept {
+    return impl_ ? &impl_->asset_system : nullptr;
 }
 RenderSystem* Engine::render_system() noexcept {
     return impl_ ? &impl_->render_system : nullptr;

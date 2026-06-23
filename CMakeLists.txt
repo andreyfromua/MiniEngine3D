@@ -59,6 +59,9 @@ target_sources(
         src/render/gl_device.cpp
         src/render/render_system.cpp
         src/render/shader_preprocessor.cpp
+        # Asset system (E3)
+        src/asset/asset_system.cpp
+        src/asset/glb_loader.cpp
 )
 
 target_compile_features(mgl3d PUBLIC cxx_std_20)
@@ -87,6 +90,7 @@ target_include_directories(
 mgl3d_enable_strict_warnings(mgl3d)
 mgl3d_link_math_dependencies(mgl3d)
 mgl3d_link_platform_dependencies(mgl3d)
+mgl3d_link_asset_dependencies(mgl3d)
 
 set_target_properties(
     mgl3d
@@ -111,6 +115,7 @@ if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
     add_subdirectory(tests/e0)
     add_subdirectory(tests/e1)
     add_subdirectory(tests/e2)
+    add_subdirectory(tests/e3)
 endif()
 
 install(

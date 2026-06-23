@@ -7,6 +7,7 @@
 #include <mgl3d/animation.hpp>
 #include <mgl3d/application.hpp>
 #include <mgl3d/asset.hpp>
+#include <mgl3d/audio.hpp>
 #include <mgl3d/collision.hpp>
 #include <mgl3d/curve.hpp>
 #include <mgl3d/export.hpp>
@@ -97,16 +98,17 @@ public:
     [[nodiscard]] UpdateGroupInfo group_info(UpdateGroupId id) const noexcept;
 
     // -- Platform services -----------------------------------
-    [[nodiscard]] InputSystem&      input()       noexcept;
-    [[nodiscard]] FileService&      files()       noexcept;
-    [[nodiscard]] StorageService&   storage()     noexcept;
-    [[nodiscard]] AssetSystem&      assets()      noexcept;
-    [[nodiscard]] AnimatorSystem&   animators()   noexcept;
-    [[nodiscard]] SceneSystem&      scene()       noexcept;
-    [[nodiscard]] CurveSystem&      curves()      noexcept;
-    [[nodiscard]] PathSystem&       paths()       noexcept;
+    [[nodiscard]] InputSystem&       input()       noexcept;
+    [[nodiscard]] FileService&       files()       noexcept;
+    [[nodiscard]] StorageService&    storage()     noexcept;
+    [[nodiscard]] AssetSystem&       assets()      noexcept;
+    [[nodiscard]] AnimatorSystem&    animators()   noexcept;
+    [[nodiscard]] SceneSystem&       scene()       noexcept;
+    [[nodiscard]] CurveSystem&       curves()      noexcept;
+    [[nodiscard]] PathSystem&        paths()       noexcept;
     [[nodiscard]] CollisionSystem2D& collision2d() noexcept;
-    [[nodiscard]] ParticleSystem&   particles()   noexcept;
+    [[nodiscard]] ParticleSystem&    particles()   noexcept;
+    [[nodiscard]] AudioSystem&       audio()       noexcept;
 
 private:
     friend class Engine;
@@ -145,6 +147,7 @@ public:
     [[nodiscard]] PathSystem*        path_system()           noexcept;
     [[nodiscard]] CollisionSystem2D* collision_system_2d()   noexcept;
     [[nodiscard]] ParticleSystem*    particle_system()       noexcept;
+    [[nodiscard]] AudioSystem*       audio_system()          noexcept;
 
     // Immutable capability report plus mutable quality state and renderer
     // resource registration (§§8–9, §18.1).  Valid after initialize().

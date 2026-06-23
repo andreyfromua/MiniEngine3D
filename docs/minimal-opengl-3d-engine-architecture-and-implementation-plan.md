@@ -332,9 +332,9 @@ E5 is divided into accepted subincrements:
 
 #### E5d — Audio
 
-- [ ] Implement private miniaudio/stb_vorbis adapters, short clips, bounded stream buffers, sources, buses, listener, voices, and typed muted continuation.
-- [ ] Implement one-shot, gapless/region loops, audio-clock fades/cross-fades, seeking, priority/stealing, pan/attenuation, pause/resume, and underrun diagnostics.
-- [ ] Implement native device and browser gesture-unlock behavior.
+- [x] Implement private miniaudio/stb_vorbis adapters, short clips, bounded stream buffers, sources, buses, listener, voices, and typed muted continuation.
+- [x] Implement one-shot, gapless/region loops, audio-clock fades/cross-fades, seeking, priority/stealing, pan/attenuation, pause/resume, and underrun diagnostics.
+- [x] Implement native device and browser gesture-unlock behavior.
 
 #### E5e — UI, Diagnostics, and Runtime Quality
 

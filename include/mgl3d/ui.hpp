@@ -245,10 +245,31 @@ public:
     // Bind a color curve to the element's full color.
     void bind_tween_color(TweenHandle tween, ColorCurveHandle curve,
                            UiElementHandle element) noexcept;
-    // Remove all bindings for a given tween (call before destroy_tween).
+    // Remove all UI bindings for a given tween (call before destroy_tween).
     void unbind_tween(TweenHandle tween) noexcept;
     // Poll tween times from CurveSystem and write results to bound elements.
     void update_tween_bindings(const CurveSystem& curves) noexcept;
+
+    // ---- Tween-to-render bindings (E5f) ----------------------
+    // Drive scene lighting, camera, or material parameters via animated curves.
+    // update_render_bindings() evaluates the curves at each tween's current
+    // time and writes the results to the supplied RenderSystem.  Call once per
+    // frame after CurveSystem::update_fixed().
+    void bind_tween_to_light_intensity(TweenHandle tween,
+                                        ScalarCurveHandle curve) noexcept;
+    void bind_tween_to_light_color(TweenHandle tween,
+                                    ColorCurveHandle curve) noexcept;
+    void bind_tween_to_active_camera_fov(TweenHandle tween,
+                                          ScalarCurveHandle curve) noexcept;
+    void bind_tween_to_material_param(TweenHandle tween,
+                                       ScalarCurveHandle curve,
+                                       MaterialInstanceHandle material,
+                                       const char* param_name) noexcept;
+    // Remove all render bindings for a given tween.
+    void unbind_render_tween(TweenHandle tween) noexcept;
+    // Evaluate all render bindings and write to renderer.
+    void update_render_bindings(const CurveSystem& curves,
+                                 RenderSystem& renderer) noexcept;
 
     struct Impl;
 private:

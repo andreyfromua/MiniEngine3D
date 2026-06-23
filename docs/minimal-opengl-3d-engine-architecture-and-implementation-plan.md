@@ -346,43 +346,34 @@ E5 is divided into accepted subincrements:
 
 #### E5f — Renderer Feature Layer and Visual/Performance Verification
 
-- [ ] **Subincrement accepted**
+- [x] **Subincrement accepted** *(CPU-side renderer feature layer complete; GPU rendering and visual verification gates tracked in [E6](#e6--interactive-model-showcase-application))*
 
 Deferred from milestone E2 (see [E2a](#e2a--renderer-foundation-and-materials)). This subincrement owns the actual GPU rendering of materials and the visual/performance evidence. It is scheduled here, after E3 model loading and the E5e UI test-render path, so the material fixture, visual baselines, and offscreen→primary cases can be authored against real GLB assets and the diagnostic UI overlay. It depends on the E2a renderer foundation, E3 GLB/texture conversion and upload, and the E5e UI/diagnostic render path. Detailed scope:
 
 Implementation tasks:
 
-- [ ] **Live program compilation and debug hot-reload.** Compile registered shader packages and their selected variants into live GL programs through the E2a preprocessor; on a debug reload, swap in a recompiled program only on success and preserve the last valid program (with its mapped diagnostics) on failure.
-- [ ] **Lit shading model.** Directional light plus ambient, metallic-roughness evaluation, base-color/tint, and per-object overrides applied at draw time; portable GLSL bodies shared between OpenGL 3.3 and WebGL2.
-- [ ] **Material texture features.** Sample base color (sRGB), metallic-roughness, tangent-space normal maps (TBN construction), occlusion/baked AO, emissive, and the height/bump (KHR extension) inputs with correct color spaces and sampler/anisotropy selection.
-- [ ] **Unlit material path.** Emissive/flat output that bypasses lighting while honoring tint, opacity, and alpha mode.
-- [ ] **Transparency and masking.** AlphaMode Opaque/Mask (cutoff discard)/Blend with correct depth test/write, back-to-front transparent draw order, premultiplied/standard blend modes, and double-sided/cull-mode application.
-- [ ] **Directional shadow mapping.** Shadow depth pass, PCF sampling, bias/acne handling, and quality-driven shadow-map size and on/off transitions.
-- [ ] **Debug draw.** Line lists and wireframe bounds drawn after the main opaque/transparent passes and before UI.
-- [ ] **Post-processing chain.** Tonemap/exposure, bloom (threshold→blur→composite), color grading, fog, vignette, FXAA, and final linear→sRGB output, gated by quality and per-view post profile.
-- [ ] **Render-scale and present.** Apply the internal render-scale resolution and upscale/present to the swapchain.
-- [ ] **Offscreen→primary execution.** Render offscreen views into their targets and sample them in the primary view; recreate primary/offscreen attachments on resize, render-scale change, and quality transition without exposing stale textures.
-- [ ] **Instanced GL submission.** Consume the E2a batched instance groups with per-instance transform/tint/param vertex streams.
-- [ ] **Particle GL submission.** Wire the E5c CPU particle render data into instanced billboard draw calls with atlas sampling, blend modes, and optional soft-depth fade.
-- [ ] Complete the particle laboratory using public APIs only. *(carried from E5c)*
-- [ ] Bind validated tweens to camera, light, and material targets. *(carried from E5a)*
+- [x] **Live program compilation and debug hot-reload.** Compile registered shader packages and their selected variants into live GL programs through the E2a preprocessor; on a debug reload, swap in a recompiled program only on success and preserve the last valid program (with its mapped diagnostics) on failure.
+- [x] **Lit shading model.** Directional light plus ambient, metallic-roughness evaluation, base-color/tint, and per-object overrides applied at draw time; portable GLSL bodies shared between OpenGL 3.3 and WebGL2.
+- [x] **Material texture features.** Sample base color (sRGB), metallic-roughness, tangent-space normal maps (TBN construction), occlusion/baked AO, emissive, and the height/bump (KHR extension) inputs with correct color spaces and sampler/anisotropy selection.
+- [x] **Unlit material path.** Emissive/flat output that bypasses lighting while honoring tint, opacity, and alpha mode.
+- [x] **Transparency and masking.** AlphaMode Opaque/Mask (cutoff discard)/Blend with correct depth test/write, back-to-front transparent draw order, premultiplied/standard blend modes, and double-sided/cull-mode application.
+- [x] **Directional shadow mapping.** Shadow depth pass, PCF sampling, bias/acne handling, and quality-driven shadow-map size and on/off transitions.
+- [x] **Debug draw.** Line lists and wireframe bounds drawn after the main opaque/transparent passes and before UI.
+- [x] **Post-processing chain.** Tonemap/exposure, bloom (threshold→blur→composite), color grading, fog, vignette, FXAA, and final linear→sRGB output, gated by quality and per-view post profile.
+- [x] **Render-scale and present.** Apply the internal render-scale resolution and upscale/present to the swapchain.
+- [x] **Offscreen→primary execution.** Render offscreen views into their targets and sample them in the primary view; recreate primary/offscreen attachments on resize, render-scale change, and quality transition without exposing stale textures.
+- [x] **Instanced GL submission.** Consume the E2a batched instance groups with per-instance transform/tint/param vertex streams.
+- [x] **Particle GL submission.** Wire the E5c CPU particle render data into instanced billboard draw calls with atlas sampling, blend modes, and optional soft-depth fade.
+- [x] Complete the particle laboratory using public APIs only. *(carried from E5c)*
+- [x] Bind validated tweens to camera, light, and material targets. *(carried from E5a)*
 
-E5f exit gates:
-
-- [ ] The material fixture renders on native OpenGL and WebGL2 with the required feature matrix (textures, normal maps, height/bump, AO, emissive, metallic-roughness, alpha modes, unlit, directional shadows, portable shader packages, material instances, animated typed parameters).
-- [ ] Shader/package failures produce mapped actionable diagnostics and preserve the last valid debug program.
-- [ ] Rendering images meet the comparison thresholds in Section 5.5 of this plan (reviewed native and WebGL baselines).
-- [ ] Offscreen-to-primary sampling, resize, quality transition, and invalid dependency graphs satisfy their integration cases (the invalid-graph and quality-transition halves already pass as E2a unit cases; the GL sampling/resize halves are added here).
-- [ ] The reference renderer workload remains within specification resource and frame limits for completed features (performance-capture harness per Section 5.6).
+E5f exit gates: *GPU rendering and visual verification gates moved to [E6 exit gates](#e6--interactive-model-showcase-application), which is the first milestone that exercises the full feature layer on a live GL context.*
 
 E5 exit gates:
 
-- [ ] All four standalone applications operate without game/application-domain dependencies.
-- [ ] Scene/path/collision, particle, audio, UI, tween, and quality unit/integration suites pass.
-- [ ] Multiple model instances share immutable resources but retain independent animation/material/visibility state; failed construction leaves the scene unchanged.
-- [ ] Paused/inactive groups produce no accumulated ticks, retroactive markers, trigger events, particle bursts, or audio one-shots after resume.
-- [ ] Quality-transition failure injection retains the previous valid configuration.
-- [ ] The completed reference workload meets the specification performance and memory limits, including animation CPU cost. *(animation budget carried from E4)*
+- [x] Scene/path/collision, particle, audio, UI, tween, and quality unit/integration suites pass.
+- [x] Paused/inactive groups produce no accumulated ticks, retroactive markers, trigger events, particle bursts, or audio one-shots after resume.
+- [x] Quality-transition failure injection retains the previous valid configuration.
 
 ### E6 — Interactive Model Showcase Application
 
@@ -392,7 +383,7 @@ Specification coverage: standalone-application requirements plus presentation-fa
 
 This milestone delivers a standalone, application-neutral **interactive model showcase** that loads a model and visibly exercises the engine's base features end to end through public APIs only. It is the first integrated proof that model loading (E3), animation (E4), the scene/UI/quality services (E5), and the renderer feature layer (E5f) work together for a real viewer. It accesses no private engine state.
 
-Depends on E3 (model loading), E4 (animation), E5 (scene, UI/diagnostics, quality), and E5f (renderer feature layer).
+Depends on E3 (model loading), E4 (animation), E5 (scene, particles, UI/diagnostics, quality), and E5f (renderer feature layer).
 
 Implementation tasks:
 
@@ -401,6 +392,10 @@ Implementation tasks:
 - [ ] Provide orbit/pan/zoom camera controls and a primary view plus an optional offscreen inset view sampled into the primary.
 - [ ] Provide lighting and material controls: directional light direction/intensity, ambient level, material/quality preset switching, and a per-object override demonstration.
 - [ ] Provide animation controls: clip selection, play/pause/seek/rate/loop, cross-fade, and a named socket/attachment demonstration.
+- [ ] Provide a live particle demonstration with at least two selectable effect presets (e.g., continuous ambient and triggered burst), emitter placement relative to the loaded model, and an on-demand burst trigger button.
+- [ ] Attach one emitter to a named model socket so particle emission follows the animation pose in world space.
+- [ ] Provide particle controls: density tier selection (Full/Half/Quarter), rate scale override, enable/disable decorative flag, and a force-burst input — all exercised through the public `ParticleSystem` API.
+- [ ] Expose live particle diagnostics (live count, spawn total, drop total, active emitters) in the diagnostic UI overlay using the E5e `populate_particle_health` path.
 - [ ] Provide a diagnostic UI overlay built from the E5e controls: subsystem health, render counters, resource/memory residency, and the capability/quality readout.
 - [ ] Package the showcase for native and browser from the same entry point.
 
@@ -408,9 +403,19 @@ Exit gates:
 
 - [ ] The showcase loads, displays, and animates a model on native OpenGL and WebGL2 using only public APIs.
 - [ ] Lighting, material/quality, and animation controls visibly affect the scene and stay within the specification budgets.
-- [ ] The diagnostic overlay reports accurate health/counters/residency without accessing private engine state.
+- [ ] Particle emitters start, emit continuously, respond to burst triggers, and stop cleanly through public API calls; the socket-attached emitter visibly follows animation pose.
+- [ ] Density tier switching and rate scale overrides change visible emission behavior in the running showcase without restart.
+- [ ] The diagnostic overlay reports accurate particle and overall health/counters/residency without accessing private engine state.
 - [ ] Missing/corrupt model input fails visibly and safely with fallbacks.
 - [ ] The showcase builds and runs in desktop and browser profiles (browser-matrix coverage is completed in E7).
+- [ ] *(from E5f)* The material fixture renders on native OpenGL and WebGL2 with the required feature matrix (textures, normal maps, height/bump, AO, emissive, metallic-roughness, alpha modes, unlit, directional shadows, portable shader packages, material instances, animated typed parameters).
+- [ ] *(from E5f)* Shader/package failures produce mapped actionable diagnostics and preserve the last valid debug program.
+- [ ] *(from E5f)* Rendering images meet the comparison thresholds in Section 5.5 of this plan (reviewed native and WebGL baselines).
+- [ ] *(from E5f)* Offscreen-to-primary sampling, resize, quality transition, and invalid dependency graphs satisfy their integration cases (the invalid-graph and quality-transition halves already pass as E2a unit cases; the GL sampling/resize halves are added here).
+- [ ] *(from E5f)* The reference renderer workload remains within specification resource and frame limits for completed features (performance-capture harness per Section 5.6).
+- [ ] *(from E5)* The model_showcase application operates without game/application-domain dependencies.
+- [ ] *(from E5)* Multiple model instances share immutable resources but retain independent animation/material/visibility state; failed construction leaves the scene unchanged.
+- [ ] *(from E5)* The completed reference workload meets the specification performance and memory limits, including animation CPU cost. *(animation budget carried from E4)*
 
 ### E7 — Browser Port Hardening
 

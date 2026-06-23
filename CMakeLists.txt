@@ -120,6 +120,7 @@ set_target_properties(
 
 if(MGL3D_BUILD_SAMPLES)
     add_subdirectory(apps/engine_smoke)
+    add_subdirectory(apps/particle_lab)  # E5f particle laboratory
 endif()
 
 if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
@@ -136,6 +137,7 @@ if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
     add_subdirectory(tests/e5c)
     add_subdirectory(tests/e5d)
     add_subdirectory(tests/e5e)
+    add_subdirectory(tests/e5f)  # Renderer feature layer and visual/performance verification
 endif()
 
 install(

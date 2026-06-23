@@ -402,6 +402,90 @@ struct ViewGraphResult {
 };
 
 // ============================================================
+// Lighting (E5f)
+// ============================================================
+
+struct DirectionalLight {
+    Vec3  direction{0.0f, -1.0f, 0.0f};  // world-space, need not be normalised
+    Color color{Color::white()};
+    float intensity{1.0f};
+};
+
+struct AmbientLight {
+    Color color{Color::white()};
+    float intensity{0.1f};
+};
+
+// ============================================================
+// Post-processing profiles (E5f)
+// ============================================================
+
+struct BloomSettings {
+    bool  enabled{false};
+    float threshold{0.8f};
+    float intensity{0.6f};
+    float blur_radius{1.0f};
+};
+
+struct FogSettings {
+    bool  enabled{false};
+    Color color{Color::white()};
+    float density{0.02f};
+    float start{10.0f};
+    float end{100.0f};
+};
+
+// Up to 8 named profiles; selected per-view via RenderViewDesc::post_profile.
+struct PostProcessingProfile {
+    bool         tonemap{true};
+    float        exposure{1.0f};
+    BloomSettings bloom{};
+    float        saturation{1.0f};
+    float        contrast{1.0f};
+    float        brightness{0.0f};
+    float        vignette_intensity{0.0f};
+    bool         fxaa{false};
+    FogSettings  fog{};
+};
+
+// ============================================================
+// Program compilation results (E5f)
+// ============================================================
+
+struct ProgramCompileResult {
+    bool        succeeded{true};
+    std::string vertex_log;
+    std::string fragment_log;
+    std::string link_log;
+};
+
+// ============================================================
+// Particle batch submission (E5f)
+// ============================================================
+
+struct ParticleInstance {
+    Vec3          position{};
+    float         size{1.0f};
+    Color         color{Color::white()};
+    float         opacity{1.0f};
+    float         rotation{0.0f};
+    std::uint32_t atlas_frame{0};
+};
+
+struct ParticleBatchDesc {
+    const ParticleInstance* particles{nullptr};
+    std::uint32_t           count{0};
+    TextureHandle           atlas_texture{};
+    SamplerHandle           sampler{};
+    std::uint32_t           atlas_cols{1};
+    std::uint32_t           atlas_rows{1};
+    bool                    additive_blend{false};
+    bool                    soft_depth{false};
+    Mat4                    emitter_world_transform{Mat4::identity()};
+    int                     render_layer{0};
+};
+
+// ============================================================
 // Renderable submission, queues and counters (§8.2, §18)
 // ============================================================
 
@@ -426,6 +510,12 @@ struct RenderCounters {
     std::uint32_t triangles{0};
     std::uint32_t state_changes{0};
     std::uint32_t program_binds{0};
+    // E5f additions
+    std::uint32_t debug_lines{0};
+    std::uint32_t debug_aabbs{0};
+    std::uint32_t debug_spheres{0};
+    std::uint32_t particle_batches{0};
+    std::uint32_t particle_instances{0};
 
     void reset() noexcept { *this = RenderCounters{}; }
 };
@@ -593,6 +683,48 @@ public:
 
     // -- Diagnostics -----------------------------------------
     [[nodiscard]] const std::vector<ShaderDiagnostic>& last_diagnostics() const noexcept;
+
+    // -- Lighting (E5f) --------------------------------------
+    void set_directional_light(const DirectionalLight& light) noexcept;
+    void set_ambient_light(const AmbientLight& light) noexcept;
+    [[nodiscard]] DirectionalLight directional_light() const noexcept;
+    [[nodiscard]] AmbientLight     ambient_light()     const noexcept;
+
+    // -- Post-processing profiles (E5f) ----------------------
+    // Profile ids match RenderViewDesc::post_profile (0–7).
+    void set_post_profile(int id, const PostProcessingProfile& profile) noexcept;
+    [[nodiscard]] PostProcessingProfile post_profile(int id) const noexcept;
+
+    // -- Active camera FOV (E5f) -----------------------------
+    void  set_active_camera_fov(float fov_radians) noexcept;
+    [[nodiscard]] float active_camera_fov() const noexcept;
+
+    // -- Built-in shader registration (E5f) ------------------
+    // Register the standard engine shader packages (mgl3d.standard, mgl3d.unlit,
+    // mgl3d.shadow_depth, mgl3d.debug_draw, mgl3d.particle) plus shared include
+    // sources (colorspace.glsl, lighting.glsl, shadow.glsl).  Call once after
+    // construction; application packages are registered afterward.
+    Status register_built_in_shaders();
+
+    // -- Program compilation (E5f) ---------------------------
+    // Preprocess all registered packages and (when a GL context is present)
+    // compile and link GPU programs.  In headless mode the preprocessing step
+    // acts as a compile-time validation pass.
+    Status compile_programs();
+    Status reload_program(ShaderPackageHandle h);
+    [[nodiscard]] ProgramCompileResult program_compile_result(ShaderPackageHandle h) const noexcept;
+
+    // -- Render-side debug draw submission (E5f) -------------
+    // Submitted each frame after UiSystem bridges its CPU debug draw buffer
+    // (cleared per frame via clear_debug_submissions).
+    void submit_debug_line(Vec3 a, Vec3 b, Color color) noexcept;
+    void submit_debug_aabb(Vec3 min_pt, Vec3 max_pt, Color color) noexcept;
+    void submit_debug_sphere(Vec3 center, float radius, Color color) noexcept;
+    void clear_debug_submissions() noexcept;
+
+    // -- Particle batch submission (E5f) ---------------------
+    void submit_particle_batch(const ParticleBatchDesc& batch) noexcept;
+    void clear_particle_submissions() noexcept;
 
     struct Impl;
 

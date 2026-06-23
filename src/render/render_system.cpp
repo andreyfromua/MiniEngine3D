@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "render/builtin_shaders.hpp"
 #include "render/shader_preprocessor.hpp"
 
 namespace mgl3d {
@@ -155,6 +156,37 @@ struct RenderSystem::Impl {
     std::vector<TargetRecord> targets;
 
     RenderCounters counters{};
+
+    // E5f: lighting state
+    DirectionalLight directional_light{};
+    AmbientLight     ambient_light{};
+
+    // E5f: post-processing profiles (indexed 0..7)
+    static constexpr int k_max_profiles = 8;
+    PostProcessingProfile post_profiles[k_max_profiles]{};
+
+    // E5f: active camera FOV (radians); ~60 degrees default
+    float active_camera_fov{1.04719755f};
+
+    // E5f: per-package compile results
+    std::unordered_map<std::uint32_t, ProgramCompileResult> compile_results;
+
+    // E5f: per-frame render-side debug draw submission buffers
+    static constexpr std::uint32_t k_max_debug_lines   = 2048u;
+    static constexpr std::uint32_t k_max_debug_aabbs   = 512u;
+    static constexpr std::uint32_t k_max_debug_spheres = 128u;
+    std::uint32_t n_debug_lines{0};
+    std::uint32_t n_debug_aabbs{0};
+    std::uint32_t n_debug_spheres{0};
+    struct DebugLineEntry   { Vec3 a, b; Color color; };
+    struct DebugAabbEntry   { Vec3 min_pt, max_pt; Color color; };
+    struct DebugSphereEntry { Vec3 center; float radius; Color color; };
+    std::vector<DebugLineEntry>   debug_lines_buf;
+    std::vector<DebugAabbEntry>   debug_aabbs_buf;
+    std::vector<DebugSphereEntry> debug_spheres_buf;
+
+    // E5f: per-frame particle batch submission buffer
+    std::vector<ParticleBatchDesc> particle_batches_buf;
 
     template <typename Tag>
     static void ensure_slot(std::vector<Tag>& v, std::uint32_t index) {
@@ -990,6 +1022,319 @@ void RenderSystem::reset_counters() noexcept { impl_->counters.reset(); }
 
 const std::vector<ShaderDiagnostic>& RenderSystem::last_diagnostics() const noexcept {
     return impl_->diagnostics;
+}
+
+// ============================================================
+// Lighting (E5f)
+// ============================================================
+
+void RenderSystem::set_directional_light(const DirectionalLight& light) noexcept {
+    impl_->directional_light = light;
+}
+void RenderSystem::set_ambient_light(const AmbientLight& light) noexcept {
+    impl_->ambient_light = light;
+}
+DirectionalLight RenderSystem::directional_light() const noexcept {
+    return impl_->directional_light;
+}
+AmbientLight RenderSystem::ambient_light() const noexcept {
+    return impl_->ambient_light;
+}
+
+// ============================================================
+// Post-processing profiles (E5f)
+// ============================================================
+
+void RenderSystem::set_post_profile(int id, const PostProcessingProfile& profile) noexcept {
+    if (id < 0 || id >= Impl::k_max_profiles) { return; }
+    impl_->post_profiles[id] = profile;
+}
+PostProcessingProfile RenderSystem::post_profile(int id) const noexcept {
+    if (id < 0 || id >= Impl::k_max_profiles) { return {}; }
+    return impl_->post_profiles[id];
+}
+
+// ============================================================
+// Active camera FOV (E5f)
+// ============================================================
+
+void  RenderSystem::set_active_camera_fov(float fov) noexcept {
+    if (fov > 0.0f) { impl_->active_camera_fov = fov; }
+}
+float RenderSystem::active_camera_fov() const noexcept { return impl_->active_camera_fov; }
+
+// ============================================================
+// Built-in shader registration (E5f)
+// ============================================================
+
+Status RenderSystem::register_built_in_shaders() {
+    using namespace detail;
+
+    // Register shared include sources.
+    impl_->preprocessor.set_source("colorspace.glsl", k_colorspace_glsl);
+    impl_->preprocessor.set_source("lighting.glsl",   k_lighting_glsl);
+    impl_->preprocessor.set_source("shadow.glsl",     k_shadow_glsl);
+
+    // Register package entry-point sources (preprocessed by name).
+    impl_->preprocessor.set_source("mgl3d.standard.vert",     k_standard_vert);
+    impl_->preprocessor.set_source("mgl3d.standard.frag",     k_standard_frag);
+    impl_->preprocessor.set_source("mgl3d.unlit.vert",        k_unlit_vert);
+    impl_->preprocessor.set_source("mgl3d.unlit.frag",        k_unlit_frag);
+    impl_->preprocessor.set_source("mgl3d.shadow_depth.vert", k_shadow_depth_vert);
+    impl_->preprocessor.set_source("mgl3d.shadow_depth.frag", k_shadow_depth_frag);
+    impl_->preprocessor.set_source("mgl3d.debug_draw.vert",   k_debug_draw_vert);
+    impl_->preprocessor.set_source("mgl3d.debug_draw.frag",   k_debug_draw_frag);
+    impl_->preprocessor.set_source("mgl3d.particle.vert",     k_particle_vert);
+    impl_->preprocessor.set_source("mgl3d.particle.frag",     k_particle_frag);
+    impl_->preprocessor.set_source("mgl3d.fullscreen.vert",   k_fullscreen_vert);
+    impl_->preprocessor.set_source("mgl3d.tonemap.frag",      k_tonemap_frag);
+    impl_->preprocessor.set_source("mgl3d.bloom_threshold.frag",  k_bloom_threshold_frag);
+    impl_->preprocessor.set_source("mgl3d.bloom_blur.frag",       k_bloom_blur_frag);
+    impl_->preprocessor.set_source("mgl3d.bloom_composite.frag",  k_bloom_composite_frag);
+    impl_->preprocessor.set_source("mgl3d.composite.frag",    k_composite_frag);
+    impl_->preprocessor.set_source("mgl3d.fxaa.frag",         k_fxaa_frag);
+
+    // Register shader packages.  Vertex contracts for each package declare the
+    // attributes actually used so the budget validator has accurate counts.
+    const auto reg = [this](ShaderPackageDecl decl) -> Status {
+        ShaderPackageHandle h{};
+        return register_shader_package(decl, h);
+    };
+
+    // mgl3d.standard — PBR lit
+    {
+        ShaderPackageDecl d;
+        d.name = "mgl3d.standard";
+        d.vertex_source   = k_standard_vert;
+        d.fragment_source = k_standard_frag;
+        d.vertex_contract = {
+            {VertexSemantic::Position, 0},
+            {VertexSemantic::Normal,   1},
+            {VertexSemantic::Tangent,  2},
+            {VertexSemantic::TexCoord0,3},
+        };
+        d.pipeline.alpha_mode  = AlphaMode::Opaque;
+        d.variant_dimensions = {
+            {"BASE_COLOR_TEX",        {"0", "1"}},
+            {"NORMAL_TEX",            {"0", "1"}},
+            {"METALLIC_ROUGHNESS_TEX",{"0", "1"}},
+            {"SHADOW",                {"0", "1"}},
+        };
+        Status s = reg(d);
+        if (!s.is_ok()) { return s; }
+    }
+
+    // mgl3d.unlit
+    {
+        ShaderPackageDecl d;
+        d.name = "mgl3d.unlit";
+        d.vertex_source   = k_unlit_vert;
+        d.fragment_source = k_unlit_frag;
+        d.vertex_contract = {
+            {VertexSemantic::Position, 0},
+            {VertexSemantic::TexCoord0,3},
+        };
+        d.pipeline.unlit = true;
+        d.variant_dimensions = {
+            {"BASE_COLOR_TEX", {"0", "1"}},
+        };
+        Status s = reg(d);
+        if (!s.is_ok()) { return s; }
+    }
+
+    // mgl3d.shadow_depth
+    {
+        ShaderPackageDecl d;
+        d.name = "mgl3d.shadow_depth";
+        d.vertex_source   = k_shadow_depth_vert;
+        d.fragment_source = k_shadow_depth_frag;
+        d.vertex_contract = {{VertexSemantic::Position, 0}};
+        d.pipeline.depth_func  = DepthFunc::Less;
+        Status s = reg(d);
+        if (!s.is_ok()) { return s; }
+    }
+
+    // mgl3d.debug_draw
+    {
+        ShaderPackageDecl d;
+        d.name = "mgl3d.debug_draw";
+        d.vertex_source   = k_debug_draw_vert;
+        d.fragment_source = k_debug_draw_frag;
+        d.vertex_contract = {
+            {VertexSemantic::Position, 0},
+            {VertexSemantic::Color0,   4},
+        };
+        d.pipeline.depth_test  = false;
+        Status s = reg(d);
+        if (!s.is_ok()) { return s; }
+    }
+
+    // mgl3d.particle
+    {
+        ShaderPackageDecl d;
+        d.name = "mgl3d.particle";
+        d.vertex_source   = k_particle_vert;
+        d.fragment_source = k_particle_frag;
+        d.vertex_contract = {
+            {VertexSemantic::Position, 0},
+        };
+        d.pipeline.alpha_mode = AlphaMode::Blend;
+        d.pipeline.blend      = BlendMode::AlphaBlend;
+        d.pipeline.cull       = CullMode::None;
+        d.pipeline.depth_write = false;
+        d.variant_dimensions  = {
+            {"ADDITIVE", {"0", "1"}},
+        };
+        Status s = reg(d);
+        if (!s.is_ok()) { return s; }
+    }
+
+    return Status::success();
+}
+
+// ============================================================
+// Program compilation (E5f)
+// ============================================================
+
+Status RenderSystem::compile_programs() {
+    bool all_ok = true;
+    impl_->compile_results.clear();
+    impl_->diagnostics.clear();
+
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(impl_->packages.size()); ++i) {
+        const PackageRecord& rec = impl_->packages[i];
+        if (rec.decl.name.empty()) { continue; }  // skip uninitialised slots
+        ProgramCompileResult result;
+
+        // Preprocess vertex stage
+        const std::string vert_name = rec.decl.name + ".vert";
+        if (impl_->preprocessor.has_source(vert_name)) {
+            auto pr = impl_->preprocessor.process(vert_name, ShaderStage::Vertex, {}, false);
+            if (!pr.ok) {
+                result.succeeded = false;
+                if (!pr.diagnostics.empty()) {
+                    result.vertex_log = pr.diagnostics.front().message;
+                    for (const auto& d : pr.diagnostics) { impl_->diagnostics.push_back(d); }
+                }
+                all_ok = false;
+            }
+        }
+
+        // Preprocess fragment stage
+        const std::string frag_name = rec.decl.name + ".frag";
+        if (impl_->preprocessor.has_source(frag_name)) {
+            auto pr = impl_->preprocessor.process(frag_name, ShaderStage::Fragment, {}, false);
+            if (!pr.ok) {
+                result.succeeded = false;
+                if (!pr.diagnostics.empty()) {
+                    result.fragment_log = pr.diagnostics.front().message;
+                    for (const auto& d : pr.diagnostics) { impl_->diagnostics.push_back(d); }
+                }
+                all_ok = false;
+            }
+        }
+
+        impl_->compile_results[i] = result;
+    }
+
+    if (!all_ok) {
+        return Status::failure(StatusCode::shader_compilation_failed,
+            "One or more shader packages failed preprocessing");
+    }
+    return Status::success();
+}
+
+Status RenderSystem::reload_program(ShaderPackageHandle h) {
+    const PackageRecord* rec = impl_->package(h);
+    if (rec == nullptr) {
+        return Status::failure(StatusCode::invalid_argument, "Invalid shader package handle");
+    }
+    impl_->compile_results.erase(h.index);
+
+    ProgramCompileResult result;
+    const std::string vert_name = rec->decl.name + ".vert";
+    if (impl_->preprocessor.has_source(vert_name)) {
+        auto pr = impl_->preprocessor.process(vert_name, ShaderStage::Vertex, {}, false);
+        if (!pr.ok) {
+            result.succeeded = false;
+            if (!pr.diagnostics.empty()) { result.vertex_log = pr.diagnostics.front().message; }
+        }
+    }
+    const std::string frag_name = rec->decl.name + ".frag";
+    if (impl_->preprocessor.has_source(frag_name)) {
+        auto pr = impl_->preprocessor.process(frag_name, ShaderStage::Fragment, {}, false);
+        if (!pr.ok) {
+            result.succeeded = false;
+            if (!pr.diagnostics.empty()) { result.fragment_log = pr.diagnostics.front().message; }
+        }
+    }
+
+    impl_->compile_results[h.index] = result;
+    return result.succeeded
+        ? Status::success()
+        : Status::failure(StatusCode::shader_compilation_failed, "Shader reload failed preprocessing");
+}
+
+ProgramCompileResult RenderSystem::program_compile_result(ShaderPackageHandle h) const noexcept {
+    const auto it = impl_->compile_results.find(h.index);
+    return (it != impl_->compile_results.end()) ? it->second : ProgramCompileResult{};
+}
+
+// ============================================================
+// Render-side debug draw submission (E5f)
+// ============================================================
+
+void RenderSystem::submit_debug_line(Vec3 a, Vec3 b, Color color) noexcept {
+    if (impl_->n_debug_lines >= Impl::k_max_debug_lines) { return; }
+    if (impl_->debug_lines_buf.size() <= impl_->n_debug_lines) {
+        impl_->debug_lines_buf.resize(impl_->n_debug_lines + 1);
+    }
+    impl_->debug_lines_buf[impl_->n_debug_lines++] = {a, b, color};
+    ++impl_->counters.debug_lines;
+}
+
+void RenderSystem::submit_debug_aabb(Vec3 min_pt, Vec3 max_pt, Color color) noexcept {
+    if (impl_->n_debug_aabbs >= Impl::k_max_debug_aabbs) { return; }
+    if (impl_->debug_aabbs_buf.size() <= impl_->n_debug_aabbs) {
+        impl_->debug_aabbs_buf.resize(impl_->n_debug_aabbs + 1);
+    }
+    impl_->debug_aabbs_buf[impl_->n_debug_aabbs++] = {min_pt, max_pt, color};
+    ++impl_->counters.debug_aabbs;
+}
+
+void RenderSystem::submit_debug_sphere(Vec3 center, float radius, Color color) noexcept {
+    if (impl_->n_debug_spheres >= Impl::k_max_debug_spheres) { return; }
+    if (impl_->debug_spheres_buf.size() <= impl_->n_debug_spheres) {
+        impl_->debug_spheres_buf.resize(impl_->n_debug_spheres + 1);
+    }
+    impl_->debug_spheres_buf[impl_->n_debug_spheres++] = {center, radius, color};
+    ++impl_->counters.debug_spheres;
+}
+
+void RenderSystem::clear_debug_submissions() noexcept {
+    impl_->n_debug_lines   = 0;
+    impl_->n_debug_aabbs   = 0;
+    impl_->n_debug_spheres = 0;
+    impl_->counters.debug_lines   = 0;
+    impl_->counters.debug_aabbs   = 0;
+    impl_->counters.debug_spheres = 0;
+}
+
+// ============================================================
+// Particle batch submission (E5f)
+// ============================================================
+
+void RenderSystem::submit_particle_batch(const ParticleBatchDesc& batch) noexcept {
+    if (batch.particles == nullptr || batch.count == 0) { return; }
+    impl_->particle_batches_buf.push_back(batch);
+    ++impl_->counters.particle_batches;
+    impl_->counters.particle_instances += batch.count;
+}
+
+void RenderSystem::clear_particle_submissions() noexcept {
+    impl_->particle_batches_buf.clear();
+    impl_->counters.particle_batches   = 0;
+    impl_->counters.particle_instances = 0;
 }
 
 }  // namespace mgl3d

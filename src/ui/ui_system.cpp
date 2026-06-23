@@ -19,12 +19,13 @@ namespace mgl3d {
 
 namespace {
 
-constexpr std::uint32_t k_max_debug_lines   = 1024u;
+constexpr std::uint32_t k_max_debug_lines    = 1024u;
 constexpr std::uint32_t k_max_debug_aabbs   = 256u;
 constexpr std::uint32_t k_max_debug_spheres = 64u;
 constexpr std::uint32_t k_max_health        = 32u;
 constexpr std::uint32_t k_max_residency     = 64u;
-constexpr std::uint32_t k_max_tween_bindings = 64u;
+constexpr std::uint32_t k_max_tween_bindings  = 64u;
+constexpr std::uint32_t k_max_render_bindings = 32u;
 
 } // namespace
 
@@ -55,6 +56,23 @@ struct ElementRecord {
 };
 
 enum class TweenBindKind : std::uint8_t { Scalar, Color };
+
+enum class RenderBindKind : std::uint8_t {
+    LightIntensity,
+    LightColor,
+    CameraFov,
+    MaterialScalar,
+};
+
+struct RenderBinding {
+    TweenHandle            tween{};
+    ScalarCurveHandle      scalar_curve{};
+    ColorCurveHandle       color_curve{};
+    MaterialInstanceHandle material{};
+    const char*            param_name{nullptr};
+    RenderBindKind         kind{RenderBindKind::LightIntensity};
+    bool                   alive{false};
+};
 
 struct TweenBinding {
     TweenHandle      tween{};
@@ -93,9 +111,13 @@ struct UiSystem::Impl {
     std::array<SubsystemHealth,  k_max_health>   health{};
     std::array<ResourceResidency,k_max_residency> residency{};
 
-    // Tween bindings
+    // Tween-to-UI bindings
     std::uint32_t n_bindings{0};
     std::array<TweenBinding, k_max_tween_bindings> bindings{};
+
+    // Tween-to-render bindings (E5f)
+    std::uint32_t n_render_bindings{0};
+    std::array<RenderBinding, k_max_render_bindings> render_bindings{};
 
     // ---- helpers -------------------------------------------
 
@@ -132,6 +154,7 @@ void UiSystem::shutdown() noexcept {
     impl_->n_lines = 0; impl_->n_aabbs = 0; impl_->n_spheres = 0;
     impl_->n_health = 0; impl_->n_residency = 0;
     impl_->n_bindings = 0;
+    impl_->n_render_bindings = 0;
 }
 
 // ============================================================
@@ -456,6 +479,102 @@ void UiSystem::update_tween_bindings(const CurveSystem& curves) noexcept {
         } else {
             const Color c = curves.evaluate_color(b.color_curve, t);
             e->color = c;
+        }
+    }
+}
+
+// ============================================================
+// Tween-to-render bindings (E5f)
+// ============================================================
+
+void UiSystem::bind_tween_to_light_intensity(TweenHandle tween,
+                                              ScalarCurveHandle curve) noexcept {
+    if (impl_->n_render_bindings >= k_max_render_bindings) { return; }
+    auto& b        = impl_->render_bindings[impl_->n_render_bindings++];
+    b.tween        = tween;
+    b.scalar_curve = curve;
+    b.kind         = RenderBindKind::LightIntensity;
+    b.alive        = true;
+}
+
+void UiSystem::bind_tween_to_light_color(TweenHandle tween,
+                                          ColorCurveHandle curve) noexcept {
+    if (impl_->n_render_bindings >= k_max_render_bindings) { return; }
+    auto& b        = impl_->render_bindings[impl_->n_render_bindings++];
+    b.tween        = tween;
+    b.color_curve  = curve;
+    b.kind         = RenderBindKind::LightColor;
+    b.alive        = true;
+}
+
+void UiSystem::bind_tween_to_active_camera_fov(TweenHandle tween,
+                                                ScalarCurveHandle curve) noexcept {
+    if (impl_->n_render_bindings >= k_max_render_bindings) { return; }
+    auto& b        = impl_->render_bindings[impl_->n_render_bindings++];
+    b.tween        = tween;
+    b.scalar_curve = curve;
+    b.kind         = RenderBindKind::CameraFov;
+    b.alive        = true;
+}
+
+void UiSystem::bind_tween_to_material_param(TweenHandle tween,
+                                             ScalarCurveHandle curve,
+                                             MaterialInstanceHandle material,
+                                             const char* param_name) noexcept {
+    if (impl_->n_render_bindings >= k_max_render_bindings) { return; }
+    if (param_name == nullptr) { return; }
+    auto& b        = impl_->render_bindings[impl_->n_render_bindings++];
+    b.tween        = tween;
+    b.scalar_curve = curve;
+    b.material     = material;
+    b.param_name   = param_name;
+    b.kind         = RenderBindKind::MaterialScalar;
+    b.alive        = true;
+}
+
+void UiSystem::unbind_render_tween(TweenHandle tween) noexcept {
+    for (std::uint32_t i = 0; i < impl_->n_render_bindings; ++i) {
+        auto& b = impl_->render_bindings[i];
+        if (b.alive && b.tween.index == tween.index &&
+            b.tween.generation == tween.generation) {
+            b.alive = false;
+        }
+    }
+}
+
+void UiSystem::update_render_bindings(const CurveSystem& curves,
+                                       RenderSystem& renderer) noexcept {
+    for (std::uint32_t i = 0; i < impl_->n_render_bindings; ++i) {
+        const auto& b = impl_->render_bindings[i];
+        if (!b.alive) { continue; }
+
+        const float t = curves.tween_time(b.tween);
+
+        switch (b.kind) {
+            case RenderBindKind::LightIntensity: {
+                DirectionalLight light = renderer.directional_light();
+                light.intensity = curves.evaluate_scalar(b.scalar_curve, t);
+                renderer.set_directional_light(light);
+                break;
+            }
+            case RenderBindKind::LightColor: {
+                DirectionalLight light = renderer.directional_light();
+                light.color = curves.evaluate_color(b.color_curve, t);
+                renderer.set_directional_light(light);
+                break;
+            }
+            case RenderBindKind::CameraFov: {
+                const float fov = curves.evaluate_scalar(b.scalar_curve, t);
+                renderer.set_active_camera_fov(fov);
+                break;
+            }
+            case RenderBindKind::MaterialScalar: {
+                if (b.param_name == nullptr) { break; }
+                const float v = curves.evaluate_scalar(b.scalar_curve, t);
+                (void)renderer.set_instance_parameter(
+                    b.material, b.param_name, ShaderParamValue::make_scalar(v));
+                break;
+            }
         }
     }
 }

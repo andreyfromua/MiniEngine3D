@@ -1,0 +1,498 @@
+#pragma once
+
+// ============================================================
+// Built-in GLSL shader sources (E5f)
+//
+// Each constant is a named virtual source suitable for
+// registration via RenderSystem::set_shader_source().
+// Sources use #include directives that the ShaderPreprocessor
+// resolves against the same named-source registry.
+//
+// Do NOT include a #version directive — the preprocessor
+// injects the correct platform prologue automatically.
+// ============================================================
+
+namespace mgl3d::detail {
+
+// ---- Shared includes ----------------------------------------
+
+inline constexpr const char* k_colorspace_glsl = R"glsl(
+// sRGB <-> linear conversion helpers.
+vec3 linear_to_srgb(vec3 c) {
+    bvec3 cut = greaterThan(c, vec3(0.0031308));
+    vec3 hi   = 1.055 * pow(c, vec3(0.41666667)) - 0.055;
+    vec3 lo   = 12.92 * c;
+    return mix(lo, hi, vec3(cut));
+}
+vec3 srgb_to_linear(vec3 c) {
+    bvec3 cut = greaterThan(c, vec3(0.04045));
+    vec3 hi   = pow((c + 0.055) / 1.055, vec3(2.4));
+    vec3 lo   = c / 12.92;
+    return mix(lo, hi, vec3(cut));
+}
+)glsl";
+
+inline constexpr const char* k_lighting_glsl = R"glsl(
+// Cook-Torrance PBR BRDF (GGX normal distribution, Smith geometry, Schlick Fresnel).
+float mgl3d_D_GGX(float NdotH, float roughness) {
+    float a  = roughness * roughness;
+    float a2 = a * a;
+    float d  = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265358979 * d * d + 0.000001);
+}
+float mgl3d_G1_Schlick(float NdotX, float k) {
+    return NdotX / (NdotX * (1.0 - k) + k);
+}
+float mgl3d_G_Smith(float NdotV, float NdotL, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return mgl3d_G1_Schlick(NdotV, k) * mgl3d_G1_Schlick(NdotL, k);
+}
+vec3 mgl3d_F_Schlick(float HdotV, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - HdotV, 0.0, 1.0), 5.0);
+}
+vec3 eval_pbr_direct(vec3 base_color, float metallic, float roughness,
+                     vec3 N, vec3 V, vec3 L,
+                     vec3 light_color, float light_intensity) {
+    vec3  H      = normalize(V + L);
+    float NdotL  = max(dot(N, L), 0.0);
+    float NdotV  = max(dot(N, V), 0.001);
+    float NdotH  = max(dot(N, H), 0.0);
+    float HdotV  = max(dot(H, V), 0.0);
+    vec3  F0     = mix(vec3(0.04), base_color, metallic);
+    float D      = mgl3d_D_GGX(NdotH, roughness);
+    float G      = mgl3d_G_Smith(NdotV, NdotL, roughness);
+    vec3  F      = mgl3d_F_Schlick(HdotV, F0);
+    vec3  spec   = (D * G * F) / max(4.0 * NdotV * NdotL, 0.001);
+    vec3  kd     = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kd * base_color / 3.14159265358979 + spec) * light_color * (light_intensity * NdotL);
+}
+)glsl";
+
+inline constexpr const char* k_shadow_glsl = R"glsl(
+// 3x3 PCF shadow sampling.
+float sample_shadow_pcf(sampler2D shadow_map, vec4 light_space_pos, float bias) {
+    vec3  proj         = light_space_pos.xyz / light_space_pos.w;
+    proj               = proj * 0.5 + 0.5;
+    if (proj.z > 1.0) { return 1.0; }
+    float current_depth = proj.z - bias;
+    vec2  ts            = 1.0 / vec2(textureSize(shadow_map, 0));
+    float shadow        = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            float d = texture(shadow_map, proj.xy + vec2(x, y) * ts).r;
+            shadow += (d >= current_depth) ? 1.0 : 0.0;
+        }
+    }
+    return shadow / 9.0;
+}
+)glsl";
+
+// ---- Standard lit shader ------------------------------------
+
+inline constexpr const char* k_standard_vert = R"glsl(
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec4 a_tangent;
+layout(location = 3) in vec2 a_uv;
+
+uniform mat4 u_mvp;
+uniform mat4 u_model;
+uniform mat3 u_normal_mat;
+
+out vec3 v_world_pos;
+out vec3 v_normal;
+out vec3 v_tangent;
+out vec3 v_bitangent;
+out vec2 v_uv;
+
+void main() {
+    vec4 world  = u_model * vec4(a_position, 1.0);
+    v_world_pos = world.xyz;
+    v_normal    = normalize(u_normal_mat * a_normal);
+    vec3 t      = normalize(u_normal_mat * a_tangent.xyz);
+    v_tangent   = t;
+    v_bitangent = cross(v_normal, t) * a_tangent.w;
+    v_uv        = a_uv;
+    gl_Position = u_mvp * vec4(a_position, 1.0);
+}
+)glsl";
+
+inline constexpr const char* k_standard_frag = R"glsl(
+#include "lighting.glsl"
+#include "colorspace.glsl"
+
+in vec3 v_world_pos;
+in vec3 v_normal;
+in vec3 v_tangent;
+in vec3 v_bitangent;
+in vec2 v_uv;
+
+uniform vec3  u_camera_pos;
+uniform vec3  u_light_dir;
+uniform vec3  u_light_color;
+uniform float u_light_intensity;
+uniform vec3  u_ambient_color;
+uniform float u_ambient_intensity;
+
+uniform vec4  u_base_color_factor;
+uniform float u_metallic_factor;
+uniform float u_roughness_factor;
+uniform vec3  u_emissive_factor;
+uniform float u_emissive_strength;
+uniform float u_normal_scale;
+uniform float u_occlusion_strength;
+uniform float u_alpha_cutoff;
+uniform int   u_alpha_mode;
+
+#ifdef WITH_BASE_COLOR_TEX
+uniform sampler2D u_base_color_tex;
+#endif
+#ifdef WITH_METALLIC_ROUGHNESS_TEX
+uniform sampler2D u_metallic_roughness_tex;
+#endif
+#ifdef WITH_NORMAL_TEX
+uniform sampler2D u_normal_tex;
+#endif
+#ifdef WITH_OCCLUSION_TEX
+uniform sampler2D u_occlusion_tex;
+#endif
+#ifdef WITH_EMISSIVE_TEX
+uniform sampler2D u_emissive_tex;
+#endif
+#ifdef WITH_SHADOW
+#include "shadow.glsl"
+uniform sampler2D u_shadow_map;
+uniform mat4      u_light_view_proj;
+#endif
+
+out vec4 frag_color;
+
+void main() {
+    vec4 base = u_base_color_factor;
+#ifdef WITH_BASE_COLOR_TEX
+    vec4 tc  = texture(u_base_color_tex, v_uv);
+    tc.rgb   = srgb_to_linear(tc.rgb);
+    base    *= tc;
+#endif
+    if (u_alpha_mode == 1 && base.a < u_alpha_cutoff) { discard; }
+
+    vec3 N = normalize(v_normal);
+#ifdef WITH_NORMAL_TEX
+    vec3 tn   = texture(u_normal_tex, v_uv).rgb * 2.0 - 1.0;
+    tn.xy    *= u_normal_scale;
+    mat3 TBN  = mat3(normalize(v_tangent), normalize(v_bitangent), N);
+    N         = normalize(TBN * tn);
+#endif
+
+    float metallic  = u_metallic_factor;
+    float roughness = u_roughness_factor;
+#ifdef WITH_METALLIC_ROUGHNESS_TEX
+    vec2 mr   = texture(u_metallic_roughness_tex, v_uv).bg;
+    metallic *= mr.x;
+    roughness *= mr.y;
+#endif
+    roughness = clamp(roughness, 0.04, 1.0);
+
+    vec3 V = normalize(u_camera_pos - v_world_pos);
+    vec3 L = normalize(-u_light_dir);
+
+    vec3 color = eval_pbr_direct(base.rgb, metallic, roughness,
+                                  N, V, L, u_light_color, u_light_intensity);
+
+    float shadow_factor = 1.0;
+#ifdef WITH_SHADOW
+    float bias    = max(0.005 * (1.0 - dot(N, L)), 0.0005);
+    vec4  sc      = u_light_view_proj * vec4(v_world_pos, 1.0);
+    shadow_factor = sample_shadow_pcf(u_shadow_map, sc, bias);
+#endif
+    color *= shadow_factor;
+
+    float ao = 1.0;
+#ifdef WITH_OCCLUSION_TEX
+    ao = mix(1.0, texture(u_occlusion_tex, v_uv).r, u_occlusion_strength);
+#endif
+    color += u_ambient_color * (u_ambient_intensity * ao) * base.rgb;
+
+    vec3 emissive = u_emissive_factor * u_emissive_strength;
+#ifdef WITH_EMISSIVE_TEX
+    emissive *= srgb_to_linear(texture(u_emissive_tex, v_uv).rgb);
+#endif
+    color += emissive;
+
+    frag_color = vec4(color, base.a);
+}
+)glsl";
+
+// ---- Unlit shader -------------------------------------------
+
+inline constexpr const char* k_unlit_vert = R"glsl(
+layout(location = 0) in vec3 a_position;
+layout(location = 3) in vec2 a_uv;
+
+uniform mat4 u_mvp;
+
+out vec2 v_uv;
+
+void main() {
+    v_uv        = a_uv;
+    gl_Position = u_mvp * vec4(a_position, 1.0);
+}
+)glsl";
+
+inline constexpr const char* k_unlit_frag = R"glsl(
+#include "colorspace.glsl"
+
+in vec2 v_uv;
+
+uniform vec4  u_base_color_factor;
+uniform vec3  u_emissive_factor;
+uniform float u_emissive_strength;
+uniform float u_alpha_cutoff;
+uniform int   u_alpha_mode;
+
+#ifdef WITH_BASE_COLOR_TEX
+uniform sampler2D u_base_color_tex;
+#endif
+#ifdef WITH_EMISSIVE_TEX
+uniform sampler2D u_emissive_tex;
+#endif
+
+out vec4 frag_color;
+
+void main() {
+    vec4 base = u_base_color_factor;
+#ifdef WITH_BASE_COLOR_TEX
+    vec4 tc = texture(u_base_color_tex, v_uv);
+    tc.rgb  = srgb_to_linear(tc.rgb);
+    base   *= tc;
+#endif
+    if (u_alpha_mode == 1 && base.a < u_alpha_cutoff) { discard; }
+    vec3 emissive = u_emissive_factor * u_emissive_strength;
+#ifdef WITH_EMISSIVE_TEX
+    emissive *= srgb_to_linear(texture(u_emissive_tex, v_uv).rgb);
+#endif
+    frag_color = vec4(base.rgb + emissive, base.a);
+}
+)glsl";
+
+// ---- Shadow depth pass --------------------------------------
+
+inline constexpr const char* k_shadow_depth_vert = R"glsl(
+layout(location = 0) in vec3 a_position;
+uniform mat4 u_light_mvp;
+void main() { gl_Position = u_light_mvp * vec4(a_position, 1.0); }
+)glsl";
+
+inline constexpr const char* k_shadow_depth_frag = R"glsl(
+// Depth-only pass: fragment output is implicit.
+void main() {}
+)glsl";
+
+// ---- Debug draw pass ----------------------------------------
+
+inline constexpr const char* k_debug_draw_vert = R"glsl(
+layout(location = 0) in vec3 a_position;
+layout(location = 4) in vec4 a_color;
+uniform mat4 u_vp;
+out vec4 v_color;
+void main() { v_color = a_color; gl_Position = u_vp * vec4(a_position, 1.0); }
+)glsl";
+
+inline constexpr const char* k_debug_draw_frag = R"glsl(
+in vec4 v_color;
+out vec4 frag_color;
+void main() { frag_color = v_color; }
+)glsl";
+
+// ---- Particle billboard pass --------------------------------
+
+inline constexpr const char* k_particle_vert = R"glsl(
+// Per-quad corner: unit billboard in [-0.5, 0.5].
+layout(location = 0) in vec2 a_quad;
+// Per-instance attributes.
+layout(location = 1) in vec3  a_world_pos;
+layout(location = 2) in float a_size;
+layout(location = 3) in float a_rotation;
+layout(location = 4) in uint  a_atlas_frame;
+layout(location = 5) in vec4  a_color;
+layout(location = 6) in float a_opacity;
+
+uniform mat4  u_view;
+uniform mat4  u_proj;
+uniform float u_atlas_inv_cols;
+uniform float u_atlas_inv_rows;
+
+out vec2  v_uv;
+out vec4  v_color;
+out float v_opacity;
+
+void main() {
+    float c     = cos(a_rotation);
+    float s     = sin(a_rotation);
+    vec2  rot   = vec2(c * a_quad.x - s * a_quad.y,
+                       s * a_quad.x + c * a_quad.y) * a_size;
+    vec4  vpos  = u_view * vec4(a_world_pos, 1.0);
+    vpos.xy    += rot;
+    gl_Position = u_proj * vpos;
+
+    uint  cols   = uint(round(1.0 / u_atlas_inv_cols));
+    uint  row    = a_atlas_frame / cols;
+    uint  col    = a_atlas_frame - row * cols;
+    vec2  origin = vec2(float(col) * u_atlas_inv_cols, float(row) * u_atlas_inv_rows);
+    v_uv         = origin + (a_quad + 0.5) * vec2(u_atlas_inv_cols, u_atlas_inv_rows);
+    v_color      = a_color;
+    v_opacity    = a_opacity;
+}
+)glsl";
+
+inline constexpr const char* k_particle_frag = R"glsl(
+in vec2  v_uv;
+in vec4  v_color;
+in float v_opacity;
+uniform sampler2D u_atlas;
+out vec4 frag_color;
+void main() { frag_color = texture(u_atlas, v_uv) * v_color * vec4(1.0, 1.0, 1.0, v_opacity); }
+)glsl";
+
+// ---- Full-screen triangle (shared post-processing vertex) ---
+
+inline constexpr const char* k_fullscreen_vert = R"glsl(
+out vec2 v_uv;
+void main() {
+    // Three-vertex full-screen triangle — no vertex buffer required.
+    vec2 pos[3];
+    pos[0] = vec2(-1.0, -1.0);
+    pos[1] = vec2( 3.0, -1.0);
+    pos[2] = vec2(-1.0,  3.0);
+    v_uv        = pos[gl_VertexID] * 0.5 + 0.5;
+    gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);
+}
+)glsl";
+
+// ---- Post-processing: tone mapping + sRGB conversion --------
+
+inline constexpr const char* k_tonemap_frag = R"glsl(
+#include "colorspace.glsl"
+in vec2 v_uv;
+uniform sampler2D u_hdr_input;
+uniform float     u_exposure;
+out vec4 frag_color;
+void main() {
+    vec3 hdr   = texture(u_hdr_input, v_uv).rgb * u_exposure;
+    vec3 tone  = hdr / (hdr + vec3(1.0));   // Reinhard
+    frag_color = vec4(linear_to_srgb(tone), 1.0);
+}
+)glsl";
+
+// ---- Post-processing: bloom threshold -----------------------
+
+inline constexpr const char* k_bloom_threshold_frag = R"glsl(
+in vec2 v_uv;
+uniform sampler2D u_input;
+uniform float     u_threshold;
+out vec4 frag_color;
+void main() {
+    vec3  c   = texture(u_input, v_uv).rgb;
+    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    frag_color = vec4(c * step(u_threshold, lum), 1.0);
+}
+)glsl";
+
+// ---- Post-processing: Gaussian blur (separable) -------------
+
+inline constexpr const char* k_bloom_blur_frag = R"glsl(
+in vec2 v_uv;
+uniform sampler2D u_input;
+uniform vec2      u_dir;   // (1,0) or (0,1) — scaled by 1/resolution externally
+out vec4 frag_color;
+void main() {
+    vec2  ts    = u_dir / vec2(textureSize(u_input, 0));
+    float w[5];
+    w[0] = 0.2270270270; w[1] = 0.1945945946;
+    w[2] = 0.1216216216; w[3] = 0.0540540541; w[4] = 0.0162162162;
+    vec3 result = texture(u_input, v_uv).rgb * w[0];
+    for (int i = 1; i < 5; ++i) {
+        result += texture(u_input, v_uv + float(i) * ts).rgb * w[i];
+        result += texture(u_input, v_uv - float(i) * ts).rgb * w[i];
+    }
+    frag_color = vec4(result, 1.0);
+}
+)glsl";
+
+// ---- Post-processing: bloom composite -----------------------
+
+inline constexpr const char* k_bloom_composite_frag = R"glsl(
+in vec2 v_uv;
+uniform sampler2D u_hdr;
+uniform sampler2D u_bloom;
+uniform float     u_bloom_intensity;
+out vec4 frag_color;
+void main() {
+    vec3 hdr   = texture(u_hdr,   v_uv).rgb;
+    vec3 bloom = texture(u_bloom, v_uv).rgb * u_bloom_intensity;
+    frag_color = vec4(hdr + bloom, 1.0);
+}
+)glsl";
+
+// ---- Post-processing: color grading + vignette --------------
+
+inline constexpr const char* k_composite_frag = R"glsl(
+in vec2 v_uv;
+uniform sampler2D u_input;
+uniform float     u_saturation;
+uniform float     u_contrast;
+uniform float     u_brightness;
+uniform float     u_vignette_intensity;
+out vec4 frag_color;
+void main() {
+    vec3  c   = texture(u_input, v_uv).rgb;
+    c         = (c - 0.5) * u_contrast + 0.5 + u_brightness;
+    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c         = mix(vec3(lum), c, u_saturation);
+    vec2  uv2 = v_uv * 2.0 - 1.0;
+    float vig = 1.0 - u_vignette_intensity * dot(uv2, uv2);
+    c        *= clamp(vig, 0.0, 1.0);
+    frag_color = vec4(max(c, vec3(0.0)), 1.0);
+}
+)glsl";
+
+// ---- Post-processing: FXAA (fast approximate anti-aliasing) -
+
+inline constexpr const char* k_fxaa_frag = R"glsl(
+in vec2 v_uv;
+uniform sampler2D u_input;
+out vec4 frag_color;
+
+float mgl3d_luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+void main() {
+    vec2  inv_res = 1.0 / vec2(textureSize(u_input, 0));
+    vec3  nw      = texture(u_input, v_uv + vec2(-1.0,-1.0) * inv_res).rgb;
+    vec3  ne      = texture(u_input, v_uv + vec2( 1.0,-1.0) * inv_res).rgb;
+    vec3  sw      = texture(u_input, v_uv + vec2(-1.0, 1.0) * inv_res).rgb;
+    vec3  se      = texture(u_input, v_uv + vec2( 1.0, 1.0) * inv_res).rgb;
+    vec3  m       = texture(u_input, v_uv).rgb;
+    float l_nw    = mgl3d_luma(nw);
+    float l_ne    = mgl3d_luma(ne);
+    float l_sw    = mgl3d_luma(sw);
+    float l_se    = mgl3d_luma(se);
+    float l_m     = mgl3d_luma(m);
+    float l_min   = min(l_m, min(min(l_nw, l_ne), min(l_sw, l_se)));
+    float l_max   = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)));
+    vec2  dir;
+    dir.x         = -((l_nw + l_ne) - (l_sw + l_se));
+    dir.y         =  ((l_nw + l_sw) - (l_ne + l_se));
+    float reduce  = max((l_nw + l_ne + l_sw + l_se) * 0.03125, 0.0078125);
+    float rcp     = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+    dir           = clamp(dir * rcp, vec2(-8.0), vec2(8.0)) * inv_res;
+    vec3  r1      = 0.5 * (texture(u_input, v_uv + dir * (0.333 - 0.5)).rgb
+                          + texture(u_input, v_uv + dir * (0.667 - 0.5)).rgb);
+    vec3  r2      = r1 * 0.5 + 0.25 * (texture(u_input, v_uv + dir * (0.0 - 0.5)).rgb
+                                       + texture(u_input, v_uv + dir * (1.0 - 0.5)).rgb);
+    float l_r2    = mgl3d_luma(r2);
+    frag_color    = vec4((l_r2 < l_min || l_r2 > l_max) ? r1 : r2, 1.0);
+}
+)glsl";
+
+}  // namespace mgl3d::detail

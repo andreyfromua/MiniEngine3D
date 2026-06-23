@@ -21,6 +21,7 @@
 #include <mgl3d/scene.hpp>
 #include <mgl3d/status.hpp>
 #include <mgl3d/storage.hpp>
+#include <mgl3d/ui.hpp>
 #include <mgl3d/update_group.hpp>
 
 namespace mgl3d {
@@ -109,6 +110,7 @@ public:
     [[nodiscard]] CollisionSystem2D& collision2d() noexcept;
     [[nodiscard]] ParticleSystem&    particles()   noexcept;
     [[nodiscard]] AudioSystem&       audio()       noexcept;
+    [[nodiscard]] UiSystem&          ui()          noexcept;
 
 private:
     friend class Engine;
@@ -148,6 +150,7 @@ public:
     [[nodiscard]] CollisionSystem2D* collision_system_2d()   noexcept;
     [[nodiscard]] ParticleSystem*    particle_system()       noexcept;
     [[nodiscard]] AudioSystem*       audio_system()          noexcept;
+    [[nodiscard]] UiSystem*          ui_system()             noexcept;
 
     // Immutable capability report plus mutable quality state and renderer
     // resource registration (§§8–9, §18.1).  Valid after initialize().

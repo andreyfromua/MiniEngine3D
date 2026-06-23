@@ -74,6 +74,8 @@ target_sources(
         src/particle/particle_system.cpp
         # Audio system (E5d)
         src/audio/audio_system.cpp
+        # UI, diagnostics, and quality (E5e)
+        src/ui/ui_system.cpp
 )
 
 target_compile_features(mgl3d PUBLIC cxx_std_20)
@@ -133,6 +135,7 @@ if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
     add_subdirectory(tests/e5b)
     add_subdirectory(tests/e5c)
     add_subdirectory(tests/e5d)
+    add_subdirectory(tests/e5e)
 endif()
 
 install(

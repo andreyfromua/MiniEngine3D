@@ -21,4 +21,5 @@
 #include <mgl3d/storage.hpp>
 #include <mgl3d/update_group.hpp>
 #include <mgl3d/particle.hpp>
+#include <mgl3d/ui.hpp>
 #include <mgl3d/version.hpp>

@@ -53,6 +53,7 @@ struct Engine::Impl final {
     CollisionSystem2D collision_system_2d{};
     ParticleSystem    particle_system{};
     AudioSystem       audio_system{};
+    UiSystem          ui_system{};
 
     EngineConfig config{};
     Logger* logger{nullptr};
@@ -111,6 +112,7 @@ struct Engine::Impl final {
             log(LogLevel::fatal, "resource", "E1_RESOURCE_LEAK: renderer GL objects remain live");
         }
 
+        ui_system.shutdown();
         audio_system.shutdown();
         particle_system.shutdown();
         collision_system_2d.shutdown();
@@ -218,6 +220,7 @@ struct Engine::Impl final {
         curve_system.update_fixed(dt, scene_system);
         particle_system.update_fixed(dt);
         audio_system.update(dt);
+        ui_system.clear_debug_draw();
         scene_system.propagate_transforms();
 
         // 5. Build the interpolated render scene
@@ -325,6 +328,9 @@ ParticleSystem& EngineServices::particles() noexcept {
 }
 AudioSystem& EngineServices::audio() noexcept {
     return engine_->impl_->audio_system;
+}
+UiSystem& EngineServices::ui() noexcept {
+    return engine_->impl_->ui_system;
 }
 
 // ============================================================
@@ -522,6 +528,9 @@ AudioSystem* Engine::audio_system() noexcept {
 }
 ParticleSystem* Engine::particle_system() noexcept {
     return impl_ ? &impl_->particle_system : nullptr;
+}
+UiSystem* Engine::ui_system() noexcept {
+    return impl_ ? &impl_->ui_system : nullptr;
 }
 
 }  // namespace mgl3d

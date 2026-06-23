@@ -195,6 +195,12 @@ public:
     [[nodiscard]] float voice_volume(AudioVoiceHandle h)  const noexcept;
     [[nodiscard]] float voice_pan(AudioVoiceHandle h)     const noexcept;
 
+    // ---- Voice pool capacity (quality coordination) ----------
+
+    // Change the runtime voice limit (clamped to [1, 32]).
+    void set_voice_limit(std::uint32_t max_voices) noexcept;
+    [[nodiscard]] std::uint32_t voice_limit() const noexcept;
+
     // ---- Update and diagnostics -------------------------------
 
     // Call once per fixed tick (or presentation frame for presentation-domain audio).

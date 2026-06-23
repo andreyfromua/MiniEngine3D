@@ -148,6 +148,7 @@ struct AudioSystem::Impl {
 
     AudioListenerDesc          listener_desc{};
     AudioDeviceState           device_state{AudioDeviceState::Uninitialized};
+    std::uint32_t              max_voices{k_max_voices};
 
     // Diagnostics
     std::uint32_t stolen_total{0};
@@ -301,7 +302,7 @@ struct AudioSystem::Impl {
         }
 
         // Try to get a free slot from the pool normally
-        if (voice_pool.live_count() < k_max_voices) {
+        if (voice_pool.live_count() < max_voices) {
             AudioVoiceHandle h = voice_pool.acquire();
             // Resize voices array if needed
             if (h.index >= static_cast<std::uint32_t>(voices.size())) {
@@ -752,12 +753,25 @@ void AudioSystem::update(float dt) noexcept {
     }
 }
 
+// ---- Voice pool capacity ------------------------------------
+
+void AudioSystem::set_voice_limit(std::uint32_t max_voices) noexcept {
+    if (!impl_) { return; }
+    constexpr std::uint32_t lo = 1u;
+    constexpr std::uint32_t hi = k_max_voices;
+    impl_->max_voices = (max_voices < lo) ? lo : (max_voices > hi) ? hi : max_voices;
+}
+
+std::uint32_t AudioSystem::voice_limit() const noexcept {
+    return impl_ ? impl_->max_voices : 0u;
+}
+
 // ---- Diagnostics --------------------------------------------
 
 AudioDiagnostics AudioSystem::diagnostics() const noexcept {
     AudioDiagnostics d;
     d.device_state    = impl_->device_state;
-    d.max_voices      = k_max_voices;
+    d.max_voices      = impl_->max_voices;
     d.stolen_total    = impl_->stolen_total;
     d.underrun_count  = impl_->underrun_count;
     d.stream_buffer_low_count = impl_->stream_buffer_low_count;

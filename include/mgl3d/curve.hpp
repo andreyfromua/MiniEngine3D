@@ -96,6 +96,7 @@ enum class TweenTarget : std::uint8_t {
     EntityTranslation,  // Vec3 curve → entity local translation
     EntityScale,        // Vec3 curve → entity local scale
     EntityVisibility,   // scalar curve (≥0.5 = visible) → entity visibility flag
+    None,               // clock-only tween; no entity output — use with UI bindings
 };
 
 // ============================================================

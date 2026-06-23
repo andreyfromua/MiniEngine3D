@@ -338,11 +338,11 @@ E5 is divided into accepted subincrements:
 
 #### E5e — UI, Diagnostics, and Runtime Quality
 
-- [ ] Implement quads, nine-slice, font-atlas text, clipping/layers, DPI layout, and immediate diagnostic controls.
-- [ ] Add scene/resource inspection, subsystem health, debug drawing, captures, and allocation/resource leak reporting.
-- [ ] Report joint palette capacity and validate against hardware limits via the capability report. *(carried from E4)*
-- [ ] Implement transactional Low/Standard/High/custom quality changes and reduced-atmosphere coordination across renderer, particles, and audio.
-- [ ] Bind validated tweens to UI targets. *(carried from E5a)*
+- [x] Implement quads, nine-slice, font-atlas text, clipping/layers, DPI layout, and immediate diagnostic controls.
+- [x] Add scene/resource inspection, subsystem health, debug drawing, captures, and allocation/resource leak reporting.
+- [x] Report joint palette capacity and validate against hardware limits via the capability report. *(carried from E4)*
+- [x] Implement transactional Low/Standard/High/custom quality changes and reduced-atmosphere coordination across renderer, particles, and audio.
+- [x] Bind validated tweens to UI targets. *(carried from E5a)*
 
 #### E5f — Renderer Feature Layer and Visual/Performance Verification
 

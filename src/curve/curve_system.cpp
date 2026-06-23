@@ -210,11 +210,14 @@ struct CurveSystem::Impl {
                 if (!c || c->keyframes.empty()) { return 0.0f; }
                 return c->keyframes.back().time;
             }
+            case TweenTarget::None:
+                return 0.0f;
         }
         return 0.0f;
     }
 
     void apply_tween(const TweenRecord& tw, CurveSystem& curves, SceneSystem& scene) const noexcept {
+        if (tw.desc.target == TweenTarget::None) { return; }
         if (!scene.entity_valid(tw.desc.entity)) { return; }
 
         switch (tw.desc.target) {
@@ -246,6 +249,8 @@ struct CurveSystem::Impl {
                 scene.set_visible(tw.desc.entity, v >= 0.5f);
                 break;
             }
+            case TweenTarget::None:
+                break;
         }
         (void)curves;
     }
@@ -372,6 +377,17 @@ float CurveSystem::color_curve_duration(ColorCurveHandle h) const noexcept {
 // ---- Tween lifecycle ---------------------------------------
 
 TweenHandle CurveSystem::create_tween(const TweenDesc& desc, const SceneSystem& scene) {
+    // None target: clock-only tween — no entity or curve validation required.
+    if (desc.target == TweenTarget::None) {
+        TweenHandle h = impl_->tween_pool.acquire();
+        if (h.index >= impl_->tweens.size()) { impl_->tweens.resize(h.index + 1); }
+        auto& tw  = impl_->tweens[h.index];
+        tw        = TweenRecord{};
+        tw.alive  = true;
+        tw.desc   = desc;
+        return h;
+    }
+
     // Validate entity is alive.
     if (!scene.entity_valid(desc.entity)) { return TweenHandle::null(); }
 
@@ -384,6 +400,8 @@ TweenHandle CurveSystem::create_tween(const TweenDesc& desc, const SceneSystem& 
         case TweenTarget::EntityVisibility:
             if (!impl_->get_scalar(desc.scalar_curve)) { return TweenHandle::null(); }
             break;
+        case TweenTarget::None:
+            break;  // handled above
     }
 
     TweenHandle h = impl_->tween_pool.acquire();

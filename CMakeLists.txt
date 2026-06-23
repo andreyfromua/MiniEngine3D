@@ -67,6 +67,9 @@ target_sources(
         # Scene and curve systems (E5a)
         src/scene/scene_system.cpp
         src/curve/curve_system.cpp
+        # Path and collision systems (E5b)
+        src/path/path_system.cpp
+        src/collision/collision_system.cpp
 )
 
 target_compile_features(mgl3d PUBLIC cxx_std_20)
@@ -123,6 +126,7 @@ if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
     add_subdirectory(tests/e3)
     add_subdirectory(tests/e4)
     add_subdirectory(tests/e5a)
+    add_subdirectory(tests/e5b)
 endif()
 
 install(

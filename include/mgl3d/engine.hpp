@@ -7,12 +7,14 @@
 #include <mgl3d/animation.hpp>
 #include <mgl3d/application.hpp>
 #include <mgl3d/asset.hpp>
+#include <mgl3d/collision.hpp>
 #include <mgl3d/curve.hpp>
 #include <mgl3d/export.hpp>
 #include <mgl3d/file.hpp>
 #include <mgl3d/input.hpp>
 #include <mgl3d/log.hpp>
 #include <mgl3d/math.hpp>
+#include <mgl3d/path.hpp>
 #include <mgl3d/render.hpp>
 #include <mgl3d/scene.hpp>
 #include <mgl3d/status.hpp>
@@ -94,13 +96,15 @@ public:
     [[nodiscard]] UpdateGroupInfo group_info(UpdateGroupId id) const noexcept;
 
     // -- Platform services -----------------------------------
-    [[nodiscard]] InputSystem&    input()     noexcept;
-    [[nodiscard]] FileService&    files()     noexcept;
-    [[nodiscard]] StorageService& storage()   noexcept;
-    [[nodiscard]] AssetSystem&    assets()    noexcept;
-    [[nodiscard]] AnimatorSystem& animators() noexcept;
-    [[nodiscard]] SceneSystem&    scene()     noexcept;
-    [[nodiscard]] CurveSystem&    curves()    noexcept;
+    [[nodiscard]] InputSystem&      input()       noexcept;
+    [[nodiscard]] FileService&      files()       noexcept;
+    [[nodiscard]] StorageService&   storage()     noexcept;
+    [[nodiscard]] AssetSystem&      assets()      noexcept;
+    [[nodiscard]] AnimatorSystem&   animators()   noexcept;
+    [[nodiscard]] SceneSystem&      scene()       noexcept;
+    [[nodiscard]] CurveSystem&      curves()      noexcept;
+    [[nodiscard]] PathSystem&       paths()       noexcept;
+    [[nodiscard]] CollisionSystem2D& collision2d() noexcept;
 
 private:
     friend class Engine;
@@ -129,13 +133,15 @@ public:
     [[nodiscard]] EngineState state() const noexcept;
 
     // Expose subsystems for external integration (e.g. test harnesses).
-    [[nodiscard]] InputSystem*    input_system()     noexcept;
-    [[nodiscard]] FileService*    file_service()     noexcept;
-    [[nodiscard]] StorageService* storage_service()  noexcept;
-    [[nodiscard]] AssetSystem*    asset_system()     noexcept;
-    [[nodiscard]] AnimatorSystem* animator_system()  noexcept;
-    [[nodiscard]] SceneSystem*    scene_system()     noexcept;
-    [[nodiscard]] CurveSystem*    curve_system()     noexcept;
+    [[nodiscard]] InputSystem*       input_system()          noexcept;
+    [[nodiscard]] FileService*       file_service()          noexcept;
+    [[nodiscard]] StorageService*    storage_service()       noexcept;
+    [[nodiscard]] AssetSystem*       asset_system()          noexcept;
+    [[nodiscard]] AnimatorSystem*    animator_system()       noexcept;
+    [[nodiscard]] SceneSystem*       scene_system()          noexcept;
+    [[nodiscard]] CurveSystem*       curve_system()          noexcept;
+    [[nodiscard]] PathSystem*        path_system()           noexcept;
+    [[nodiscard]] CollisionSystem2D* collision_system_2d()   noexcept;
 
     // Immutable capability report plus mutable quality state and renderer
     // resource registration (§§8–9, §18.1).  Valid after initialize().

@@ -319,11 +319,11 @@ E5 is divided into accepted subincrements:
 
 #### E5b — Paths and Collision
 
-- [ ] Implement path validation, arc-length tables, sampling, nearest-distance queries, markers, and followers.
-- [ ] Implement stable collision candidate metadata, conditional Ignore/Overlap/Block filters, ignored IDs/tags, one-way normals/tolerances, moving one-way behavior, and drop-through policy inputs.
-- [ ] Implement 2D primitives, broad phase, triggers, sweeps, contacts, and kinematic sweep-and-slide.
-- [ ] Implement moving-support displacement and configurable step/slope/grounding assistance.
-- [ ] Implement the baseline allocation-free 3D query set and path/collision laboratory.
+- [x] Implement path validation, arc-length tables, sampling, nearest-distance queries, markers, and followers.
+- [x] Implement stable collision candidate metadata, conditional Ignore/Overlap/Block filters, ignored IDs/tags, one-way normals/tolerances, moving one-way behavior, and drop-through policy inputs.
+- [x] Implement 2D primitives, broad phase, triggers, sweeps, contacts, and kinematic sweep-and-slide.
+- [x] Implement moving-support displacement and configurable step/slope/grounding assistance.
+- [x] Implement the baseline allocation-free 3D query set and path/collision laboratory.
 
 #### E5c — Particle System
 

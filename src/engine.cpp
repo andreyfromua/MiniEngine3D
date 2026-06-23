@@ -46,9 +46,11 @@ struct Engine::Impl final {
     FileService file_service{};
     StorageService storage_service{};
     AssetSystem    asset_system{};
-    AnimatorSystem anim_system{};
-    SceneSystem    scene_system{};
-    CurveSystem    curve_system{};
+    AnimatorSystem   anim_system{};
+    SceneSystem      scene_system{};
+    CurveSystem      curve_system{};
+    PathSystem       path_system{};
+    CollisionSystem2D collision_system_2d{};
 
     EngineConfig config{};
     Logger* logger{nullptr};
@@ -107,6 +109,8 @@ struct Engine::Impl final {
             log(LogLevel::fatal, "resource", "E1_RESOURCE_LEAK: renderer GL objects remain live");
         }
 
+        collision_system_2d.shutdown();
+        path_system.shutdown();
         curve_system.shutdown();
         scene_system.shutdown();
         asset_system.shutdown();
@@ -304,6 +308,12 @@ SceneSystem& EngineServices::scene() noexcept {
 CurveSystem& EngineServices::curves() noexcept {
     return engine_->impl_->curve_system;
 }
+PathSystem& EngineServices::paths() noexcept {
+    return engine_->impl_->path_system;
+}
+CollisionSystem2D& EngineServices::collision2d() noexcept {
+    return engine_->impl_->collision_system_2d;
+}
 
 // ============================================================
 // Engine
@@ -485,6 +495,12 @@ SceneSystem* Engine::scene_system() noexcept {
 }
 CurveSystem* Engine::curve_system() noexcept {
     return impl_ ? &impl_->curve_system : nullptr;
+}
+PathSystem* Engine::path_system() noexcept {
+    return impl_ ? &impl_->path_system : nullptr;
+}
+CollisionSystem2D* Engine::collision_system_2d() noexcept {
+    return impl_ ? &impl_->collision_system_2d : nullptr;
 }
 RenderSystem* Engine::render_system() noexcept {
     return impl_ ? &impl_->render_system : nullptr;

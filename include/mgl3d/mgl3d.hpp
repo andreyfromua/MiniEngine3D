@@ -2,6 +2,7 @@
 
 #include <mgl3d/animation.hpp>
 #include <mgl3d/application.hpp>
+#include <mgl3d/collision.hpp>
 #include <mgl3d/curve.hpp>
 #include <mgl3d/assert.hpp>
 #include <mgl3d/asset.hpp>
@@ -12,6 +13,7 @@
 #include <mgl3d/input.hpp>
 #include <mgl3d/log.hpp>
 #include <mgl3d/math.hpp>
+#include <mgl3d/path.hpp>
 #include <mgl3d/render.hpp>
 #include <mgl3d/scene.hpp>
 #include <mgl3d/status.hpp>

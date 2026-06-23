@@ -9,6 +9,7 @@
 #include <mgl3d/input.hpp>
 #include <mgl3d/log.hpp>
 #include <mgl3d/math.hpp>
+#include <mgl3d/render.hpp>
 #include <mgl3d/status.hpp>
 #include <mgl3d/storage.hpp>
 #include <mgl3d/update_group.hpp>

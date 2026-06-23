@@ -12,6 +12,7 @@
 #include "platform/platform.hpp"
 #include "platform/storage.hpp"
 #include "render/clear_frame_renderer.hpp"
+#include "render/gl_device.hpp"
 
 #if defined(MGL3D_PLATFORM_WEB)
 #include <emscripten.h>
@@ -40,6 +41,7 @@ struct UpdateGroupSlot {
 struct Engine::Impl final {
     detail::Platform platform{};
     detail::ClearFrameRenderer renderer{};
+    RenderSystem render_system{};
     InputSystem input_system{};
     FileService file_service{};
     StorageService storage_service{};
@@ -351,6 +353,30 @@ Status Engine::initialize(Application& application, EngineConfig config) {
         return status;
     }
 
+    // Detect the immutable capability report and verify the RAII wrappers
+    // release cleanly, then apply the initial quality preset (§§8.3, 18.1).
+    {
+        CapabilityReport report;
+        detail::detect_capabilities(report);
+        impl_->render_system.set_capability_report(report);
+        const std::string caps_msg =
+            "E2_CAPABILITIES: API " + report.api_name + "; max_texture "
+            + std::to_string(report.max_texture_size) + "; program budget "
+            + std::to_string(report.max_linked_programs);
+        impl_->log(LogLevel::info, "renderer", caps_msg);
+
+        if (detail::gl_resource_self_check()) {
+            impl_->log(LogLevel::info, "resource",
+                "E2_RESOURCE_CLEAN: GL RAII wrappers released all objects");
+        } else {
+            impl_->log(LogLevel::error, "resource",
+                "E2_RESOURCE_LEAK: GL RAII wrapper self-check failed");
+        }
+
+        (void)impl_->render_system.request_quality(QualityPreset::Standard);
+        impl_->render_system.commit_quality();
+    }
+
     // Initialize application
     impl_->application_started = true;
     status = application.on_initialize(services_);
@@ -414,6 +440,9 @@ FileService* Engine::file_service() noexcept {
 }
 StorageService* Engine::storage_service() noexcept {
     return impl_ ? &impl_->storage_service : nullptr;
+}
+RenderSystem* Engine::render_system() noexcept {
+    return impl_ ? &impl_->render_system : nullptr;
 }
 
 }  // namespace mgl3d

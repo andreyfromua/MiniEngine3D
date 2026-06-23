@@ -56,6 +56,9 @@ target_sources(
         src/platform/storage.cpp
         # Renderer
         src/render/clear_frame_renderer.cpp
+        src/render/gl_device.cpp
+        src/render/render_system.cpp
+        src/render/shader_preprocessor.cpp
 )
 
 target_compile_features(mgl3d PUBLIC cxx_std_20)
@@ -107,6 +110,7 @@ if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
     endif()
     add_subdirectory(tests/e0)
     add_subdirectory(tests/e1)
+    add_subdirectory(tests/e2)
 endif()
 
 install(

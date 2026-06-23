@@ -10,6 +10,7 @@
 #include <mgl3d/input.hpp>
 #include <mgl3d/log.hpp>
 #include <mgl3d/math.hpp>
+#include <mgl3d/render.hpp>
 #include <mgl3d/status.hpp>
 #include <mgl3d/storage.hpp>
 #include <mgl3d/update_group.hpp>
@@ -124,6 +125,10 @@ public:
     [[nodiscard]] InputSystem* input_system() noexcept;
     [[nodiscard]] FileService* file_service() noexcept;
     [[nodiscard]] StorageService* storage_service() noexcept;
+
+    // Immutable capability report plus mutable quality state and renderer
+    // resource registration (§§8–9, §18.1).  Valid after initialize().
+    [[nodiscard]] RenderSystem* render_system() noexcept;
 
     struct Impl;
 

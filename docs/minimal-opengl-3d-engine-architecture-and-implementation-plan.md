@@ -8,7 +8,7 @@ The plan is application-neutral. It defines the engine independently of any part
 
 - A specification requirement is changed only in the specification. This plan may choose an implementation technique but cannot weaken the requirement.
 - Every implementation task references one or more specification sections.
-- Milestones E0–E7 are cumulative. A milestone is complete only when its deliverables and verification gates pass on the required targets.
+- Milestones E0–E8 are cumulative. A milestone is complete only when its deliverables and verification gates pass on the required targets.
 - Public APIs are designed from application use cases and neutral samples before implementation details are exposed.
 - Third-party types remain behind private adapters. Replacing a dependency must not require application-source changes.
 - Native and browser portability is proven continuously; WebGL2 portability is not postponed until the end.
@@ -52,7 +52,7 @@ The implementation should use these conceptual areas:
 | Public engine include tree | Stable public values, handles, configurations, and service interfaces |
 | Private runtime source tree | Module implementations and private backend adapters |
 | Platform backends | Native GLFW/GLAD and Emscripten/WebGL2 implementations |
-| Standalone applications | Engine smoke, animation laboratory, path/collision laboratory, and particle laboratory |
+| Standalone applications | Engine smoke, animation laboratory, path/collision laboratory, particle laboratory, and the interactive model showcase application |
 | Asset tools | Validation, packing, manifest generation, shader processing, and conversion integration |
 | Test tree | Unit, integration, architecture, rendering, performance, and browser suites |
 | Fixture tree | Small licensed or project-authored GLB, shader, texture, audio, font, level-neutral, and corrupt-input assets |
@@ -178,8 +178,9 @@ The build must enforce:
 | W4 Animation | Clip metadata/control, skeleton/node clips, blending, acknowledged root motion/events, sockets, and skinning | W1–W3, W2 palettes | E4 |
 | W5 Scene and spatial | Model instantiation, activation, scene graph, curves, paths, conditional collision filters, and kinematic helpers | W1, W3, selected W2/W4 handles | E5 |
 | W6 Supporting runtime | Particles, audio, UI/debug, quality coordination | W1–W5 as applicable | E5 |
-| W7 Browser hardening | Lifecycle, fetch/storage/audio unlock, recovery, budgets | All active modules | E6 |
-| W8 Release engineering | External-consumer proof, docs, licenses, baselines, artifacts | E0–E7 | E7 |
+| W6.5 Showcase application | Interactive model viewer exercising loaded models, lighting, animation, materials/quality, and diagnostics | E3–E5 and E5f | E6 |
+| W7 Browser hardening | Lifecycle, fetch/storage/audio unlock, recovery, budgets | All active modules | E7 |
+| W8 Release engineering | External-consumer proof, docs, licenses, baselines, artifacts | E0–E8 | E8 |
 
 W2 and early W3 can overlap after the GPU upload interface is stable. W4 CPU animation sampling can overlap late W3, but skinning integration waits for both asset conversion and renderer palette upload. W5 path/curve work can overlap W4; scene integration must preserve the module dependency graph.
 
@@ -229,27 +230,30 @@ Exit gates:
 
 ### E2 — Renderer and Materials
 
-- [ ] **Milestone accepted**
-
 Specification coverage: §§8–9 and renderer-facing parts of §§17–19.
+
+E2 delivers the deterministic CPU-side renderer foundation and material system in subincrement **E2a** (below). The GPU feature layer (shading, textures, shadows, debug draw, post-processing) and its visual/performance verification gates are intentionally **deferred to subincrement [E5f](#e5f--renderer-feature-layer-and-visualperformance-verification)**, scheduled after model loading (E3) and the UI test-render path (E5e). Deferring lets the material fixture, visual baselines, and offscreen→primary cases be authored against real GLB assets and the diagnostic UI overlay instead of throwaway scaffolding, while keeping every deferred feature explicitly tracked. E2a is accepted independently.
+
+#### E2a — Renderer Foundation and Materials
+
+- [x] **Subincrement accepted**
 
 Implementation tasks:
 
-- [ ] Implement GL resource wrappers, deferred deletion, buffers, vertex arrays, textures, samplers, framebuffers, and programs.
-- [ ] Implement the shader preprocessor, includes, platform prologues, mapped diagnostics, uniform blocks, variants, and debug reload.
-- [ ] Implement shader-package registration, parameter metadata, variant limits, base materials, material instances, and per-object overrides.
-- [ ] Implement static mesh formats, queues, cameras, culling, sorting, state caching, instancing, and render targets.
-- [ ] Implement one primary plus the Portable Baseline offscreen-view count, dependency ordering, fixed/relative targets, target sampling, and cycle/read-write hazard diagnostics.
-- [ ] Add lighting and material texture features, transparency/masking, directional shadows, debug draw, and post-processing.
-- [ ] Add immutable capability reporting and initial quality-setting application.
+- [x] Implement GL resource wrappers, deferred deletion, buffers, vertex arrays, textures, samplers, framebuffers, and programs.
+- [x] Implement the shader preprocessor, includes, platform prologues, mapped diagnostics, uniform-block metadata, and variant selection. *(live GL program compilation and debug hot-reload move to [E5f](#e5f--renderer-feature-layer-and-visualperformance-verification))*
+- [x] Implement shader-package registration, parameter metadata, variant limits, base materials, material instances, and per-object overrides.
+- [x] Implement static mesh formats, queues, cameras, culling, sorting, state-change accounting, instanced batching, and render-target descriptions.
+- [x] Implement one primary plus the Portable Baseline offscreen-view count, dependency ordering, fixed/relative target sizing, sample-edge validation, and cycle/read-write hazard diagnostics.
+- [x] Add immutable capability reporting and initial (transactional) quality-setting application with failure rollback.
 
-Exit gates:
+E2a exit gates:
 
-- [ ] The material fixture renders on native OpenGL and WebGL2 with the required feature matrix.
-- [ ] Shader/package failures produce mapped actionable diagnostics and preserve the last valid debug program.
-- [ ] Rendering images meet the comparison thresholds in Section 5.5 of this plan.
-- [ ] Offscreen-to-primary sampling, resize, quality transition, and invalid dependency graphs satisfy their integration cases.
-- [ ] The reference renderer workload remains within specification resource and frame limits for completed features.
+- [x] Shader-package/parameter validation, variant-budget limits, material inheritance/override rollback, mesh/queue/culling/sorting/instancing, render-view dependency ordering/cycles/duplicate-writes/read-write hazards, and capability/quality-transition unit suites pass on native debug.
+- [x] Public renderer headers contain no backend types and the engine still links/builds in desktop and browser profiles.
+- [x] Engine initialization detects the immutable capability report and reports a clean GL RAII resource self-check.
+
+The GPU feature layer that builds on this foundation is deferred to subincrement [E5f](#e5f--renderer-feature-layer-and-visualperformance-verification).
 
 ### E3 — Assets, Load Sessions, and Static GLB
 
@@ -269,7 +273,7 @@ Implementation tasks:
 
 Exit gates:
 
-- [ ] Valid static GLB fixtures load from memory and render on native and browser targets.
+- [ ] Valid static GLB fixtures load from memory and draw on native and browser targets through the baseline shader path. *(Full material-feature rendering, shadows, post-processing, and reviewed visual baselines are verified later in [E5f](#e5f--renderer-feature-layer-and-visualperformance-verification).)*
 - [ ] Malformed/corrupt fixtures fail safely with stable field/asset diagnostics.
 - [ ] Unique, missing, duplicate, and unnamed subresource fixtures produce the specified lookup and validation results.
 - [ ] Shared requests, cancellation, retry, fallback, upload, unload, and stale-handle cases pass.
@@ -342,6 +346,34 @@ E5 is divided into accepted subincrements:
 - [ ] Add scene/resource inspection, subsystem health, debug drawing, captures, and allocation/resource leak reporting.
 - [ ] Implement transactional Low/Standard/High/custom quality changes and reduced-atmosphere coordination across renderer, particles, and audio.
 
+#### E5f — Renderer Feature Layer and Visual/Performance Verification
+
+- [ ] **Subincrement accepted**
+
+Deferred from milestone E2 (see [E2a](#e2a--renderer-foundation-and-materials)). This subincrement owns the actual GPU rendering of materials and the visual/performance evidence. It is scheduled here, after E3 model loading and the E5e UI test-render path, so the material fixture, visual baselines, and offscreen→primary cases can be authored against real GLB assets and the diagnostic UI overlay. It depends on the E2a renderer foundation, E3 GLB/texture conversion and upload, and the E5e UI/diagnostic render path. Detailed scope:
+
+Implementation tasks:
+
+- [ ] **Live program compilation and debug hot-reload.** Compile registered shader packages and their selected variants into live GL programs through the E2a preprocessor; on a debug reload, swap in a recompiled program only on success and preserve the last valid program (with its mapped diagnostics) on failure.
+- [ ] **Lit shading model.** Directional light plus ambient, metallic-roughness evaluation, base-color/tint, and per-object overrides applied at draw time; portable GLSL bodies shared between OpenGL 3.3 and WebGL2.
+- [ ] **Material texture features.** Sample base color (sRGB), metallic-roughness, tangent-space normal maps (TBN construction), occlusion/baked AO, emissive, and the height/bump (KHR extension) inputs with correct color spaces and sampler/anisotropy selection.
+- [ ] **Unlit material path.** Emissive/flat output that bypasses lighting while honoring tint, opacity, and alpha mode.
+- [ ] **Transparency and masking.** AlphaMode Opaque/Mask (cutoff discard)/Blend with correct depth test/write, back-to-front transparent draw order, premultiplied/standard blend modes, and double-sided/cull-mode application.
+- [ ] **Directional shadow mapping.** Shadow depth pass, PCF sampling, bias/acne handling, and quality-driven shadow-map size and on/off transitions.
+- [ ] **Debug draw.** Line lists and wireframe bounds drawn after the main opaque/transparent passes and before UI.
+- [ ] **Post-processing chain.** Tonemap/exposure, bloom (threshold→blur→composite), color grading, fog, vignette, FXAA, and final linear→sRGB output, gated by quality and per-view post profile.
+- [ ] **Render-scale and present.** Apply the internal render-scale resolution and upscale/present to the swapchain.
+- [ ] **Offscreen→primary execution.** Render offscreen views into their targets and sample them in the primary view; recreate primary/offscreen attachments on resize, render-scale change, and quality transition without exposing stale textures.
+- [ ] **Instanced GL submission.** Consume the E2a batched instance groups with per-instance transform/tint/param vertex streams.
+
+E5f exit gates:
+
+- [ ] The material fixture renders on native OpenGL and WebGL2 with the required feature matrix (textures, normal maps, height/bump, AO, emissive, metallic-roughness, alpha modes, unlit, directional shadows, portable shader packages, material instances, animated typed parameters).
+- [ ] Shader/package failures produce mapped actionable diagnostics and preserve the last valid debug program.
+- [ ] Rendering images meet the comparison thresholds in Section 5.5 of this plan (reviewed native and WebGL baselines).
+- [ ] Offscreen-to-primary sampling, resize, quality transition, and invalid dependency graphs satisfy their integration cases (the invalid-graph and quality-transition halves already pass as E2a unit cases; the GL sampling/resize halves are added here).
+- [ ] The reference renderer workload remains within specification resource and frame limits for completed features (performance-capture harness per Section 5.6).
+
 E5 exit gates:
 
 - [ ] All four standalone applications operate without game/application-domain dependencies.
@@ -351,7 +383,35 @@ E5 exit gates:
 - [ ] Quality-transition failure injection retains the previous valid configuration.
 - [ ] The completed reference workload meets the specification performance and memory limits.
 
-### E6 — Browser Port Hardening
+### E6 — Interactive Model Showcase Application
+
+- [ ] **Milestone accepted**
+
+Specification coverage: standalone-application requirements plus presentation-facing parts of §§8–13, 15, 17, and 18.
+
+This milestone delivers a standalone, application-neutral **interactive model showcase** that loads a model and visibly exercises the engine's base features end to end through public APIs only. It is the first integrated proof that model loading (E3), animation (E4), the scene/UI/quality services (E5), and the renderer feature layer (E5f) work together for a real viewer. It accesses no private engine state.
+
+Depends on E3 (model loading), E4 (animation), E5 (scene, UI/diagnostics, quality), and E5f (renderer feature layer).
+
+Implementation tasks:
+
+- [ ] Create a standalone `model_showcase` application target that links only the public engine package (no private headers).
+- [ ] Load and display static and animated GLB models through public asset/load-session APIs with visible load progress, fallbacks, and safe failure for missing/corrupt input.
+- [ ] Provide orbit/pan/zoom camera controls and a primary view plus an optional offscreen inset view sampled into the primary.
+- [ ] Provide lighting and material controls: directional light direction/intensity, ambient level, material/quality preset switching, and a per-object override demonstration.
+- [ ] Provide animation controls: clip selection, play/pause/seek/rate/loop, cross-fade, and a named socket/attachment demonstration.
+- [ ] Provide a diagnostic UI overlay built from the E5e controls: subsystem health, render counters, resource/memory residency, and the capability/quality readout.
+- [ ] Package the showcase for native and browser from the same entry point.
+
+Exit gates:
+
+- [ ] The showcase loads, displays, and animates a model on native OpenGL and WebGL2 using only public APIs.
+- [ ] Lighting, material/quality, and animation controls visibly affect the scene and stay within the specification budgets.
+- [ ] The diagnostic overlay reports accurate health/counters/residency without accessing private engine state.
+- [ ] Missing/corrupt model input fails visibly and safely with fallbacks.
+- [ ] The showcase builds and runs in desktop and browser profiles (browser-matrix coverage is completed in E7).
+
+### E7 — Browser Port Hardening
 
 - [ ] **Milestone accepted**
 
@@ -378,7 +438,7 @@ Exit gates:
 - [ ] Repeated fixed-step input playback produces stable within-build results.
 - [ ] Core steady-state verification reports no unexpected per-tick allocation.
 
-### E7 — Reuse and Release Qualification
+### E8 — Reuse and Release Qualification
 
 - [ ] **Milestone accepted**
 
@@ -529,7 +589,7 @@ Required jobs:
 8. ThreadSanitizer command-queue/callback checks where supported.
 9. Scheduled rendering and performance comparisons on recorded reference runners.
 
-Pull requests run affected fast suites plus boundary checks. The main branch runs the complete native unit/integration matrix. Browser, rendering, sanitizer, and performance jobs may be split into required merge jobs and scheduled qualification jobs, but E6/E7 cannot be accepted with a required job missing.
+Pull requests run affected fast suites plus boundary checks. The main branch runs the complete native unit/integration matrix. Browser, rendering, sanitizer, and performance jobs may be split into required merge jobs and scheduled qualification jobs, but E7/E8 cannot be accepted with a required job missing.
 
 ### 5.9 Verification Evidence
 
@@ -562,12 +622,12 @@ The engine implementation baseline is accepted when:
 - Missing/corrupt assets and initialization failures remain visible and safe.
 - Resource cleanup completes before device/context destruction.
 - Public documentation is sufficient to build a second small application.
-- The E7 verification evidence defined in Section 5.9 is complete and contains no unresolved release-blocking result.
+- The E8 verification evidence defined in Section 5.9 is complete and contains no unresolved release-blocking result.
 
 ## 7. Release and Change Control
 
 - Public releases use semantic versioning and the compatibility rules in [Specification §19.1](minimal-opengl-3d-engine-specification.md#191-versioning-and-compatibility).
-- A release candidate is cut only from an accepted E7 revision.
+- A release candidate is cut only from an accepted E8 revision.
 - Dependency upgrades run the full affected verification matrix and update license notices.
 - Public API breaks require a major-version decision record and external-consumer migration notes.
 - Specification changes identify affected milestones, implementation tasks, fixtures, budgets, and host-application integration.
@@ -580,6 +640,6 @@ The engine implementation baseline is accepted when:
 3. Establish public-header and backend-boundary checks before adding modules.
 4. Implement E1 lifecycle, time, handles, input, asynchronous files, and storage with mocks.
 5. Freeze the renderer command/resource boundary, then begin E2 and the E3 manifest/cache skeleton in parallel.
-6. Re-estimate E3–E7 after the first portable material fixture meets its native/WebGL baseline.
+6. Re-estimate E3–E8 after the first portable material fixture meets its native/WebGL baseline.
 
 The first application integration should begin against accepted E3/E5 public surfaces, not private work-in-progress engine internals.

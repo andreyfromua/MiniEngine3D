@@ -10,6 +10,7 @@ set(MGL3D_EMSCRIPTEN_VERSION "5.0.3")
 set(MGL3D_CGLTF_VERSION "v1.14")
 set(MGL3D_STB_COMMIT "ae721c50eaf761660b4f90cc590453cdb0c2acd0")  # pinned stable
 set(MGL3D_JSON_VERSION "v3.11.3")
+set(MGL3D_IMGUI_VERSION "v1.91.8")
 
 function(mgl3d_fetch_asset_dependencies)
     # cgltf — single-header GLB/glTF parser; no CMakeLists.txt in v1.14
@@ -140,6 +141,59 @@ function(mgl3d_configure_dependencies)
     )
     FetchContent_MakeAvailable(glad)
     glad_add_library(mgl3d_glad STATIC REPRODUCIBLE LOADER API gl:core=3.3)
+endfunction()
+
+function(mgl3d_fetch_imgui_dependencies)
+    FetchContent_Declare(
+        imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG        ${MGL3D_IMGUI_VERSION}
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_GetProperties(imgui)
+    if(NOT imgui_POPULATED)
+        FetchContent_Populate(imgui)
+    endif()
+
+    set(IMGUI_SOURCES
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    )
+    if(NOT EMSCRIPTEN)
+        list(APPEND IMGUI_SOURCES
+            ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+            ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+        )
+    endif()
+
+    add_library(mgl3d_imgui STATIC ${IMGUI_SOURCES})
+    target_include_directories(mgl3d_imgui SYSTEM PUBLIC
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+    )
+    if(NOT EMSCRIPTEN)
+        find_package(OpenGL REQUIRED)
+        target_link_libraries(mgl3d_imgui PRIVATE glfw OpenGL::GL)
+        target_compile_definitions(mgl3d_imgui PUBLIC IMGUI_IMPL_OPENGL_LOADER_GLAD2=1)
+    else()
+        target_compile_definitions(mgl3d_imgui PUBLIC
+            IMGUI_IMPL_OPENGL_ES3=1
+            MGL3D_PLATFORM_WEB=1
+        )
+    endif()
+    set_target_properties(mgl3d_imgui PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+    # imgui sources generate warnings under strict settings; suppress them for this external target
+    if(MSVC)
+        target_compile_options(mgl3d_imgui PRIVATE /W0)
+    else()
+        target_compile_options(mgl3d_imgui PRIVATE -w)
+    endif()
+endfunction()
+
+function(mgl3d_link_imgui_dependencies target)
+    target_link_libraries(${target} PRIVATE mgl3d_imgui)
 endfunction()
 
 function(mgl3d_link_math_dependencies target)

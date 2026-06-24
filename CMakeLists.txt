@@ -120,7 +120,11 @@ set_target_properties(
 
 if(MGL3D_BUILD_SAMPLES)
     add_subdirectory(apps/engine_smoke)
-    add_subdirectory(apps/particle_lab)  # E5f particle laboratory
+    add_subdirectory(apps/particle_lab)    # E5f particle laboratory
+    if(MGL3D_FETCH_DEPENDENCIES)
+        mgl3d_fetch_imgui_dependencies()
+    endif()
+    add_subdirectory(apps/engine_showcase) # E6 interactive engine showcase
 endif()
 
 if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
@@ -138,6 +142,7 @@ if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
     add_subdirectory(tests/e5d)
     add_subdirectory(tests/e5e)
     add_subdirectory(tests/e5f)  # Renderer feature layer and visual/performance verification
+    add_subdirectory(tests/e6)   # Interactive engine showcase
 endif()
 
 install(

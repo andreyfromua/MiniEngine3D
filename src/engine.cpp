@@ -163,6 +163,10 @@ struct Engine::Impl final {
 
         if (platform.should_close()) { exit_requested = true; }
 
+        // Keep the renderer viewport in sync with the framebuffer (handles both
+        // HiDPI initial sizing and runtime window resizes).
+        renderer.resize(platform.width(), platform.height());
+
         // 2. Accumulate wall time; clamp to catch-up budget per group
         const double now = platform.monotonic_seconds();
         const double wall_delta = std::max(0.0, now - previous_seconds);
@@ -233,8 +237,9 @@ struct Engine::Impl final {
         const double elapsed = now - start_seconds;
         application->on_frame({frame_index, elapsed, interpolation});
 
-        // 6. Render and present
-        renderer.render(elapsed);
+        // 6. Render, overlay (ImGui), and present
+        renderer.render(elapsed, render_system.last_view_proj());
+        application->on_imgui();
         platform.present();
         ++frame_index;
 
@@ -296,6 +301,10 @@ UpdateGroupInfo EngineServices::group_info(UpdateGroupId id) const noexcept {
     return info;
 }
 
+RenderSystem& EngineServices::render() noexcept {
+    return engine_->impl_->render_system;
+}
+
 InputSystem& EngineServices::input() noexcept {
     return engine_->impl_->input_system;
 }
@@ -331,6 +340,11 @@ AudioSystem& EngineServices::audio() noexcept {
 }
 UiSystem& EngineServices::ui() noexcept {
     return engine_->impl_->ui_system;
+}
+
+void* EngineServices::native_window_handle() const noexcept {
+    if (!engine_ || !engine_->impl_) { return nullptr; }
+    return engine_->impl_->platform.native_window_handle();
 }
 
 // ============================================================
@@ -393,11 +407,12 @@ Status Engine::initialize(Application& application, EngineConfig config) {
         return status;
     }
 
-    // Initialize renderer
+    // Initialize renderer with the true framebuffer pixel dimensions (not the
+    // logical window size, which differs on HiDPI / Retina displays).
     status = impl_->renderer.initialize(
         impl_->config.clear_color,
-        impl_->config.display_width,
-        impl_->config.display_height,
+        impl_->platform.width(),
+        impl_->platform.height(),
         *impl_->logger
     );
     if (!status) {

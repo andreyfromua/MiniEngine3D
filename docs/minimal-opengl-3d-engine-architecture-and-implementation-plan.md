@@ -52,7 +52,7 @@ The implementation should use these conceptual areas:
 | Public engine include tree | Stable public values, handles, configurations, and service interfaces |
 | Private runtime source tree | Module implementations and private backend adapters |
 | Platform backends | Native GLFW/GLAD and Emscripten/WebGL2 implementations |
-| Standalone applications | Engine smoke, animation laboratory, path/collision laboratory, particle laboratory, and the interactive model showcase application |
+| Standalone applications | Engine smoke, animation laboratory, path/collision laboratory, particle laboratory, and the interactive engine showcase application |
 | Asset tools | Validation, packing, manifest generation, shader processing, and conversion integration |
 | Test tree | Unit, integration, architecture, rendering, performance, and browser suites |
 | Fixture tree | Small licensed or project-authored GLB, shader, texture, audio, font, level-neutral, and corrupt-input assets |
@@ -178,7 +178,7 @@ The build must enforce:
 | W4 Animation | Clip metadata/control, skeleton/node clips, blending, acknowledged root motion/events, sockets, and skinning | W1–W3, W2 palettes | E4 |
 | W5 Scene and spatial | Model instantiation, activation, scene graph, curves, paths, conditional collision filters, and kinematic helpers | W1, W3, selected W2/W4 handles | E5 |
 | W6 Supporting runtime | Particles, audio, UI/debug, quality coordination | W1–W5 as applicable | E5 |
-| W6.5 Showcase application | Interactive model viewer exercising loaded models, lighting, animation, materials/quality, and diagnostics | E3–E5 and E5f | E6 |
+| W6.5 Showcase application | Interactive engine showcase exercising loaded models, lighting, animation, particles, materials/quality, and diagnostics | E3–E5 and E5f | E6 |
 | W7 Browser hardening | Lifecycle, fetch/storage/audio unlock, recovery, budgets | All active modules | E7 |
 | W8 Release engineering | External-consumer proof, docs, licenses, baselines, artifacts | E0–E8 | E8 |
 
@@ -346,7 +346,7 @@ E5 is divided into accepted subincrements:
 
 #### E5f — Renderer Feature Layer and Visual/Performance Verification
 
-- [x] **Subincrement accepted** *(CPU-side renderer feature layer complete; GPU rendering and visual verification gates tracked in [E6](#e6--interactive-model-showcase-application))*
+- [x] **Subincrement accepted** *(CPU-side renderer feature layer complete; GPU rendering and visual verification gates tracked in [E6](#e6--interactive-engine-showcase-application))*
 
 Deferred from milestone E2 (see [E2a](#e2a--renderer-foundation-and-materials)). This subincrement owns the actual GPU rendering of materials and the visual/performance evidence. It is scheduled here, after E3 model loading and the E5e UI test-render path, so the material fixture, visual baselines, and offscreen→primary cases can be authored against real GLB assets and the diagnostic UI overlay. It depends on the E2a renderer foundation, E3 GLB/texture conversion and upload, and the E5e UI/diagnostic render path. Detailed scope:
 
@@ -367,7 +367,7 @@ Implementation tasks:
 - [x] Complete the particle laboratory using public APIs only. *(carried from E5c)*
 - [x] Bind validated tweens to camera, light, and material targets. *(carried from E5a)*
 
-E5f exit gates: *GPU rendering and visual verification gates moved to [E6 exit gates](#e6--interactive-model-showcase-application), which is the first milestone that exercises the full feature layer on a live GL context.*
+E5f exit gates: *GPU rendering and visual verification gates moved to [E6 exit gates](#e6--interactive-engine-showcase-application), which is the first milestone that exercises the full feature layer on a live GL context.*
 
 E5 exit gates:
 
@@ -375,37 +375,38 @@ E5 exit gates:
 - [x] Paused/inactive groups produce no accumulated ticks, retroactive markers, trigger events, particle bursts, or audio one-shots after resume.
 - [x] Quality-transition failure injection retains the previous valid configuration.
 
-### E6 — Interactive Model Showcase Application
+### E6 — Interactive Engine Showcase Application
 
 - [ ] **Milestone accepted**
 
 Specification coverage: standalone-application requirements plus presentation-facing parts of §§8–13, 15, 17, and 18.
 
-This milestone delivers a standalone, application-neutral **interactive model showcase** that loads a model and visibly exercises the engine's base features end to end through public APIs only. It is the first integrated proof that model loading (E3), animation (E4), the scene/UI/quality services (E5), and the renderer feature layer (E5f) work together for a real viewer. It accesses no private engine state.
+This milestone delivers a standalone, application-neutral **interactive engine showcase** that loads a model and visibly exercises the engine's base features end to end through public APIs only. It is the first integrated proof that model loading (E3), animation (E4), the scene/UI/quality services (E5), and the renderer feature layer (E5f) work together for a real viewer. It accesses no private engine state.
 
 Depends on E3 (model loading), E4 (animation), E5 (scene, particles, UI/diagnostics, quality), and E5f (renderer feature layer).
 
 Implementation tasks:
 
-- [ ] Create a standalone `model_showcase` application target that links only the public engine package (no private headers).
-- [ ] Load and display static and animated GLB models through public asset/load-session APIs with visible load progress, fallbacks, and safe failure for missing/corrupt input.
-- [ ] Provide orbit/pan/zoom camera controls and a primary view plus an optional offscreen inset view sampled into the primary.
-- [ ] Provide lighting and material controls: directional light direction/intensity, ambient level, material/quality preset switching, and a per-object override demonstration.
-- [ ] Provide animation controls: clip selection, play/pause/seek/rate/loop, cross-fade, and a named socket/attachment demonstration.
-- [ ] Provide a live particle demonstration with at least two selectable effect presets (e.g., continuous ambient and triggered burst), emitter placement relative to the loaded model, and an on-demand burst trigger button.
-- [ ] Attach one emitter to a named model socket so particle emission follows the animation pose in world space.
-- [ ] Provide particle controls: density tier selection (Full/Half/Quarter), rate scale override, enable/disable decorative flag, and a force-burst input — all exercised through the public `ParticleSystem` API.
-- [ ] Expose live particle diagnostics (live count, spawn total, drop total, active emitters) in the diagnostic UI overlay using the E5e `populate_particle_health` path.
-- [ ] Provide a diagnostic UI overlay built from the E5e controls: subsystem health, render counters, resource/memory residency, and the capability/quality readout.
-- [ ] Package the showcase for native and browser from the same entry point.
+- [x] Create a standalone `engine_showcase` application target that links only the public engine package (no private headers); integrate Dear ImGui as a showcase-only dependency (not part of the engine package) for native and browser builds.
+- [x] Load and display static and animated GLB models through public asset/load-session APIs with visible load progress, fallbacks, and safe failure for missing/corrupt input.
+- [x] Provide orbit/pan/zoom camera controls via mouse/touch and keyboard shortcuts (WASD + arrow keys); a primary view plus an optional offscreen inset view sampled into the primary.
+- [x] Provide an ImGui panel for lighting and material controls: sliders for directional light direction/intensity and ambient level, dropdown for material/quality preset switching, and a per-object override demonstration.
+- [x] Provide an ImGui panel for animation controls: clip selection list, play/pause/seek timeline, rate slider, loop toggle, cross-fade duration input, and a named socket/attachment demonstration; playback also controllable via keyboard shortcuts (Space, arrow keys).
+- [x] Provide a live particle demonstration with at least two selectable effect presets (e.g., continuous ambient and triggered burst), emitter placement relative to the loaded model, and an on-demand burst trigger button in the ImGui panel and a keyboard shortcut.
+- [x] Attach one emitter to a named model socket so particle emission follows the animation pose in world space.
+- [x] Provide an ImGui panel for particle controls: density tier selection (Full/Half/Quarter), rate scale slider, enable/disable decorative toggle, and a force-burst button — all exercised through the public `ParticleSystem` API.
+- [x] Expose live particle diagnostics (live count, spawn total, drop total, active emitters) in the diagnostic UI overlay using the E5e `populate_particle_health` path.
+- [x] Provide a diagnostic ImGui overlay built from the E5e controls: subsystem health, render counters, resource/memory residency, and the capability/quality readout; toggled by a keyboard shortcut.
+- [x] Package the showcase for native and browser from the same entry point.
 
 Exit gates:
 
 - [ ] The showcase loads, displays, and animates a model on native OpenGL and WebGL2 using only public APIs.
+- [ ] All ImGui control panels (lighting, materials, animation, particles) visibly affect the scene in real time; equivalent keyboard shortcuts produce the same effect.
 - [ ] Lighting, material/quality, and animation controls visibly affect the scene and stay within the specification budgets.
-- [ ] Particle emitters start, emit continuously, respond to burst triggers, and stop cleanly through public API calls; the socket-attached emitter visibly follows animation pose.
+- [ ] Particle emitters start, emit continuously, respond to burst triggers (panel button and keyboard shortcut), and stop cleanly through public API calls; the socket-attached emitter visibly follows animation pose.
 - [ ] Density tier switching and rate scale overrides change visible emission behavior in the running showcase without restart.
-- [ ] The diagnostic overlay reports accurate particle and overall health/counters/residency without accessing private engine state.
+- [ ] The diagnostic overlay reports accurate particle and overall health/counters/residency without accessing private engine state; it can be toggled on/off via keyboard shortcut.
 - [ ] Missing/corrupt model input fails visibly and safely with fallbacks.
 - [ ] The showcase builds and runs in desktop and browser profiles (browser-matrix coverage is completed in E7).
 - [ ] *(from E5f)* The material fixture renders on native OpenGL and WebGL2 with the required feature matrix (textures, normal maps, height/bump, AO, emissive, metallic-roughness, alpha modes, unlit, directional shadows, portable shader packages, material instances, animated typed parameters).
@@ -413,7 +414,7 @@ Exit gates:
 - [ ] *(from E5f)* Rendering images meet the comparison thresholds in Section 5.5 of this plan (reviewed native and WebGL baselines).
 - [ ] *(from E5f)* Offscreen-to-primary sampling, resize, quality transition, and invalid dependency graphs satisfy their integration cases (the invalid-graph and quality-transition halves already pass as E2a unit cases; the GL sampling/resize halves are added here).
 - [ ] *(from E5f)* The reference renderer workload remains within specification resource and frame limits for completed features (performance-capture harness per Section 5.6).
-- [ ] *(from E5)* The model_showcase application operates without game/application-domain dependencies.
+- [ ] *(from E5)* The engine_showcase application operates without game/application-domain dependencies.
 - [ ] *(from E5)* Multiple model instances share immutable resources but retain independent animation/material/visibility state; failed construction leaves the scene unchanged.
 - [ ] *(from E5)* The completed reference workload meets the specification performance and memory limits, including animation CPU cost. *(animation budget carried from E4)*
 

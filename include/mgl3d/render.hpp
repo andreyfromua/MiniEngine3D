@@ -680,6 +680,7 @@ public:
     );
     [[nodiscard]] const RenderCounters& counters() const noexcept;
     void reset_counters() noexcept;
+    [[nodiscard]] Mat4 last_view_proj() const noexcept;
 
     // -- Diagnostics -----------------------------------------
     [[nodiscard]] const std::vector<ShaderDiagnostic>& last_diagnostics() const noexcept;

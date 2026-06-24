@@ -161,6 +161,9 @@ struct RenderSystem::Impl {
     DirectionalLight directional_light{};
     AmbientLight     ambient_light{};
 
+    // Last view-projection matrix submitted via build_view(); identity until first call.
+    Mat4 last_view_proj{Mat4::identity()};
+
     // E5f: post-processing profiles (indexed 0..7)
     static constexpr int k_max_profiles = 8;
     PostProcessingProfile post_profiles[k_max_profiles]{};
@@ -884,6 +887,7 @@ std::vector<std::uint32_t> RenderSystem::build_view(
     ++impl_->counters.views;
 
     const Mat4 view_proj = view.projection * view.view;
+    impl_->last_view_proj = view_proj;
     const Frustum frustum = frustum_from_view_proj(view_proj);
 
     struct Item {
@@ -1019,6 +1023,7 @@ std::vector<std::uint32_t> RenderSystem::build_view(
 
 const RenderCounters& RenderSystem::counters() const noexcept { return impl_->counters; }
 void RenderSystem::reset_counters() noexcept { impl_->counters.reset(); }
+Mat4 RenderSystem::last_view_proj() const noexcept { return impl_->last_view_proj; }
 
 const std::vector<ShaderDiagnostic>& RenderSystem::last_diagnostics() const noexcept {
     return impl_->diagnostics;

@@ -19,9 +19,10 @@ namespace {
 #if defined(MGL3D_PLATFORM_WEB)
 constexpr const char* vertex_source = R"(
 #version 300 es
-layout(location = 0) in vec2 aPosition;
+layout(location = 0) in vec3 aPosition;
+uniform mat4 uMVP;
 void main() {
-    gl_Position = vec4(aPosition, 0.0, 1.0);
+    gl_Position = uMVP * vec4(aPosition, 1.0);
 }
 )";
 
@@ -37,9 +38,10 @@ void main() {
 #else
 constexpr const char* vertex_source = R"(
 #version 330 core
-layout(location = 0) in vec2 aPosition;
+layout(location = 0) in vec3 aPosition;
+uniform mat4 uMVP;
 void main() {
-    gl_Position = vec4(aPosition, 0.0, 1.0);
+    gl_Position = uMVP * vec4(aPosition, 1.0);
 }
 )";
 
@@ -143,10 +145,11 @@ Status ClearFrameRenderer::initialize(
         return Status::failure(StatusCode::shader_compilation_failed, message);
     }
 
-    constexpr std::array<float, 6> vertices{
-        -0.55F, -0.45F,
-        0.55F, -0.45F,
-        0.0F, 0.55F,
+    // Triangle in world space: lies flat at y=0, one metre across, apex at (0,1,0).
+    constexpr std::array<float, 9> vertices{
+        -0.5F, 0.0F, 0.0F,
+         0.5F, 0.0F, 0.0F,
+         0.0F, 1.0F, 0.0F,
     };
 
     glGenVertexArrays(1, &vertex_array_);
@@ -160,7 +163,7 @@ Status ClearFrameRenderer::initialize(
         GL_STATIC_DRAW
     );
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * static_cast<int>(sizeof(float)), nullptr);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * static_cast<int>(sizeof(float)), nullptr);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindVertexArray(0);
 
@@ -173,6 +176,44 @@ Status ClearFrameRenderer::initialize(
         );
     }
 
+    mvp_uniform_ = glGetUniformLocation(program_, "uMVP");
+    if (mvp_uniform_ < 0) {
+        shutdown();
+        return Status::failure(
+            StatusCode::graphics_initialization_failed,
+            "Portable smoke shader is missing uMVP"
+        );
+    }
+
+    // Ground grid: ±10 units on the XZ plane (y = 0), 1-unit spacing.
+    {
+        constexpr int k_half = 10;
+        std::vector<float> grid_verts;
+        grid_verts.reserve(static_cast<std::size_t>((2 * k_half + 1) * 4 * 3));
+        for (int i = -k_half; i <= k_half; ++i) {
+            const float fi = static_cast<float>(i);
+            // Line along X (Z = fi)
+            grid_verts.push_back(static_cast<float>(-k_half)); grid_verts.push_back(0.f); grid_verts.push_back(fi);
+            grid_verts.push_back(static_cast<float>( k_half)); grid_verts.push_back(0.f); grid_verts.push_back(fi);
+            // Line along Z (X = fi)
+            grid_verts.push_back(fi); grid_verts.push_back(0.f); grid_verts.push_back(static_cast<float>(-k_half));
+            grid_verts.push_back(fi); grid_verts.push_back(0.f); grid_verts.push_back(static_cast<float>( k_half));
+        }
+        grid_vertex_count_ = static_cast<int>(grid_verts.size() / 3);
+
+        glGenVertexArrays(1, &grid_vertex_array_);
+        glBindVertexArray(grid_vertex_array_);
+        glGenBuffers(1, &grid_vertex_buffer_);
+        glBindBuffer(GL_ARRAY_BUFFER, grid_vertex_buffer_);
+        glBufferData(GL_ARRAY_BUFFER,
+            static_cast<GLsizeiptr>(grid_verts.size() * sizeof(float)),
+            grid_verts.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * static_cast<int>(sizeof(float)), nullptr);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+    }
+
     const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     const std::string message = std::string("Portable shader pipeline ready; API: ")
         + (version != nullptr ? version : "unknown");
@@ -180,22 +221,45 @@ Status ClearFrameRenderer::initialize(
     return Status::success();
 }
 
-void ClearFrameRenderer::render(const double elapsed_seconds) noexcept {
+void ClearFrameRenderer::render(const double elapsed_seconds, const Mat4& view_proj) noexcept {
     const float pulse = 0.5F + 0.5F * static_cast<float>(std::sin(elapsed_seconds * 1.5));
 
     glViewport(0, 0, viewport_width_, viewport_height_);
     glClearColor(clear_color_.red, clear_color_.green, clear_color_.blue, clear_color_.alpha);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+
     glUseProgram(program_);
+    // Mat4 is column-major with Vec4 columns[4]; pass its raw floats directly.
+    glUniformMatrix4fv(mvp_uniform_, 1, GL_FALSE,
+        reinterpret_cast<const float*>(&view_proj));
+
+    // Ground grid (dark grey lines on XZ plane)
+    glUniform4f(color_uniform_, 0.32F, 0.32F, 0.32F, 1.0F);
+    glBindVertexArray(grid_vertex_array_);
+    glDrawArrays(GL_LINES, 0, grid_vertex_count_);
+
+    // Animated triangle above the grid
     glUniform4f(color_uniform_, 0.15F + 0.25F * pulse, 0.65F, 0.95F - 0.2F * pulse, 1.0F);
     glBindVertexArray(vertex_array_);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+
     glBindVertexArray(0);
     glUseProgram(0);
+    glDisable(GL_DEPTH_TEST);
 }
 
 void ClearFrameRenderer::shutdown() noexcept {
+    if (grid_vertex_buffer_ != 0) {
+        glDeleteBuffers(1, &grid_vertex_buffer_);
+        grid_vertex_buffer_ = 0;
+    }
+    if (grid_vertex_array_ != 0) {
+        glDeleteVertexArrays(1, &grid_vertex_array_);
+        grid_vertex_array_ = 0;
+    }
     if (vertex_buffer_ != 0) {
         glDeleteBuffers(1, &vertex_buffer_);
         vertex_buffer_ = 0;
@@ -209,6 +273,8 @@ void ClearFrameRenderer::shutdown() noexcept {
         program_ = 0;
     }
     color_uniform_ = -1;
+    mvp_uniform_ = -1;
+    grid_vertex_count_ = 0;
 }
 
 unsigned int ClearFrameRenderer::live_resource_count() const noexcept {
@@ -216,6 +282,8 @@ unsigned int ClearFrameRenderer::live_resource_count() const noexcept {
     count += program_ != 0 ? 1U : 0U;
     count += vertex_array_ != 0 ? 1U : 0U;
     count += vertex_buffer_ != 0 ? 1U : 0U;
+    count += grid_vertex_array_ != 0 ? 1U : 0U;
+    count += grid_vertex_buffer_ != 0 ? 1U : 0U;
     return count;
 }
 

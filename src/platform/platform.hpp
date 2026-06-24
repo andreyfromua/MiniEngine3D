@@ -40,6 +40,9 @@ public:
     [[nodiscard]] int width() const noexcept;
     [[nodiscard]] int height() const noexcept;
 
+    // GLFWwindow* on native; nullptr on web.
+    [[nodiscard]] void* native_window_handle() const noexcept;
+
     // Event forwarders called by static GLFW callbacks (Platform is a friend of InputSystem).
     void ev_key(int key, int action) noexcept;
     void ev_mouse_button(int button, int action) noexcept;

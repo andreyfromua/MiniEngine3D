@@ -49,6 +49,12 @@ public:
     virtual void on_focus_lost() noexcept {}
     virtual void on_suspend() noexcept {}
     virtual void on_resume() noexcept {}
+
+    // Called once per frame after the engine's own rendering, before buffer
+    // swap.  The GL context is current.  Use this for immediate-mode GUI
+    // (e.g., Dear ImGui) or any other end-of-frame overlay rendering.
+    // Default implementation does nothing.
+    virtual void on_imgui() noexcept {}
 };
 
 }  // namespace mgl3d

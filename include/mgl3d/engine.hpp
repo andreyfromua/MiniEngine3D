@@ -99,6 +99,7 @@ public:
     [[nodiscard]] UpdateGroupInfo group_info(UpdateGroupId id) const noexcept;
 
     // -- Platform services -----------------------------------
+    [[nodiscard]] RenderSystem&      render()      noexcept;
     [[nodiscard]] InputSystem&       input()       noexcept;
     [[nodiscard]] FileService&       files()       noexcept;
     [[nodiscard]] StorageService&    storage()     noexcept;
@@ -111,6 +112,10 @@ public:
     [[nodiscard]] ParticleSystem&    particles()   noexcept;
     [[nodiscard]] AudioSystem&       audio()       noexcept;
     [[nodiscard]] UiSystem&          ui()          noexcept;
+
+    // Returns the native window handle for platform integration (e.g., Dear ImGui).
+    // Native builds: GLFWwindow* cast to void*.  Browser builds: nullptr.
+    [[nodiscard]] void* native_window_handle() const noexcept;
 
 private:
     friend class Engine;

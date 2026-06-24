@@ -206,6 +206,11 @@ Status Platform::initialize(
     glfwMakeContextCurrent(impl_->window);
     glfwSwapInterval(config.vertical_sync ? 1 : 0);
 
+    // On HiDPI / Retina displays the framebuffer size differs from the window
+    // (logical) size.  Query it now so width()/height() always return the true
+    // pixel dimensions that glViewport must use.
+    glfwGetFramebufferSize(impl_->window, &impl_->width, &impl_->height);
+
     glfwSetKeyCallback(impl_->window, glfw_key_callback);
     glfwSetMouseButtonCallback(impl_->window, glfw_mouse_button_callback);
     glfwSetCursorPosCallback(impl_->window, glfw_cursor_pos_callback);
@@ -313,6 +318,14 @@ double Platform::monotonic_seconds() const noexcept {
 
 int Platform::width() const noexcept { return impl_->width; }
 int Platform::height() const noexcept { return impl_->height; }
+
+void* Platform::native_window_handle() const noexcept {
+#if defined(MGL3D_PLATFORM_WEB)
+    return nullptr;
+#else
+    return impl_->window;
+#endif
+}
 
 void Platform::notify_ready() noexcept {
     if (impl_->logger) { impl_->logger->write({LogLevel::info, "lifecycle", "MGL3D_READY"}); }

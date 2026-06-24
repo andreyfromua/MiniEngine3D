@@ -23,6 +23,63 @@ Use `--hidden --no-vsync --frames 3` for a bounded native smoke run.
 
 When the pinned GLAD source cannot be downloaded, macOS developers can configure with `-DMGL3D_USE_APPLE_SYSTEM_OPENGL=ON`. This uses exported Apple OpenGL symbols only as an offline development fallback; it does not satisfy the E0 GLAD release gate.
 
+## Standalone applications
+
+### engine_smoke
+
+Minimal lifecycle smoke test — confirms the engine starts, runs, and shuts down cleanly.
+
+```sh
+cmake --build build/native-debug --target engine_smoke
+./build/native-debug/apps/engine_smoke/engine_smoke
+./build/native-debug/apps/engine_smoke/engine_smoke --hidden --no-vsync --frames 60
+```
+
+### particle_lab
+
+Headless particle system laboratory (no window required). Exercises emitter resources, lifecycle, quality tiers, burst scheduling, and the particle-to-renderer render bridge.
+
+```sh
+cmake --build build/native-debug --target particle_lab
+./build/native-debug/apps/particle_lab/particle_lab
+```
+
+### engine_showcase
+
+Interactive engine showcase demonstrating the full public API surface: model loading, skeletal animation, PBR lighting, particle effects, material/quality control, and live diagnostics. Requires a display. Dear ImGui panels are available on native builds.
+
+```sh
+cmake --build build/native-debug --target engine_showcase
+# Run with default fallback geometry (no model file needed):
+./build/native-debug/apps/engine_showcase/engine_showcase
+# Load a GLB model:
+./build/native-debug/apps/engine_showcase/engine_showcase --model path/to/model.glb
+# Headless bounded run (CI-safe):
+./build/native-debug/apps/engine_showcase/engine_showcase --hidden --no-vsync --frames 120
+```
+
+**Keyboard controls:**
+
+| Key | Action |
+|-----|--------|
+| Mouse drag (left) | Orbit camera |
+| Mouse drag (right) | Pan target |
+| Mouse scroll | Zoom |
+| W A S D | Move camera target |
+| Space | Play / pause animation |
+| ← → | Seek animation ±1 s |
+| ↑ ↓ | Increase / decrease playback speed |
+| L | Toggle loop mode |
+| N / P | Next / previous animation clip |
+| F | Trigger particle burst |
+| Q / E | Decrease / increase particle density tier |
+| F1 | Toggle diagnostic overlay |
+| F2 | Toggle lighting panel |
+| F3 | Toggle animation panel |
+| F4 | Toggle particle panel |
+| R | Reset camera |
+| Escape | Exit |
+
 ## Browser build
 
 Install and activate Emscripten SDK 5.0.3 so `EMSDK` points to its root, then:
@@ -32,6 +89,16 @@ Install and activate Emscripten SDK 5.0.3 so `EMSDK` points to its root, then:
 3. Serve `build/browser-debug/apps/engine_smoke/` from an HTTP server and open `engine_smoke.html`.
 
 The page publishes `MGL3D_READY` to the console, sets `data-mgl3d-ready="true"` on the document body, and dispatches a `mgl3d-ready` browser event.
+
+## Tests
+
+```sh
+# Run all tests:
+ctest --preset native-debug
+
+# Run only E6 tests:
+ctest --preset native-debug -L e6
+```
 
 ## Installed-package consumer
 

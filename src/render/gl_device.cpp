@@ -44,7 +44,7 @@ void detect_capabilities(CapabilityReport& report) {
 
     // Portable Baseline structural limits (§18.1) — fixed, not driver-tunable.
     report.max_offscreen_views = 2;
-    report.max_linked_programs = 48;
+    report.max_linked_programs = 256;
     report.max_joints = 128;
     report.max_joint_influences = 4;
     report.max_local_lights = 4;

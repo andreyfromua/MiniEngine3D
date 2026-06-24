@@ -183,6 +183,7 @@ private:
     void imgui_animation_panel(EngineServices& services);
     void imgui_particle_panel(EngineServices& services);
     void imgui_diagnostic_panel(EngineServices& services);
+    void imgui_render_mode_panel(EngineServices& services);
 #endif
 
     // -- State --------------------------------------------------
@@ -205,6 +206,10 @@ private:
     bool model_loaded_{false};
     bool model_failed_{false};
     std::string model_error_;
+
+    // Scene nodes (model node_index → EntityHandle)
+    std::vector<EntityHandle> node_entities_;
+    bool model_has_skin_{false};
 
     // Animation
     std::vector<AnimClipHandle> anim_clips_;
@@ -246,6 +251,8 @@ private:
     bool show_lighting_{true};
     bool show_animation_{true};
     bool show_particles_{true};
+    bool show_render_modes_{true};
+    int  render_mode_{3};  // 0=wireframe 1=solid 2=textured 3=full PBR
 
     // ImGui init guard
     bool imgui_initialized_{false};
@@ -379,8 +386,33 @@ void ShowcaseApplication::load_model(EngineServices& services) {
     const ModelResource* res = services.assets().model(model_handle_);
     if (!res) { return; }
 
+    // Register model nodes with the SceneSystem so world transforms propagate.
+    {
+        auto& scene = services.scene();
+        const std::size_t nc = res->nodes.size();
+        node_entities_.resize(nc);
+        for (std::size_t ni = 0; ni < nc; ++ni) {
+            node_entities_[ni] = scene.create_entity();
+        }
+        for (std::size_t ni = 0; ni < nc; ++ni) {
+            const ModelNode& mn = res->nodes[ni];
+            if (mn.parent_index >= 0
+                    && static_cast<std::size_t>(mn.parent_index) < nc) {
+                scene.set_parent(node_entities_[ni],
+                    node_entities_[static_cast<std::size_t>(mn.parent_index)],
+                    ReparentPolicy::KeepLocalTransform);
+            }
+            LocalTransform lt;
+            lt.translation = mn.translation;
+            lt.rotation    = mn.rotation;
+            lt.scale       = mn.scale;
+            scene.set_local_transform(node_entities_[ni], lt);
+        }
+    }
+
     // Register skeleton and clips if present
-    if (!res->skins.empty()) {
+    model_has_skin_ = !res->skins.empty();
+    if (model_has_skin_) {
         skeleton_ = services.animators().register_skeleton(res->skins[0]);
         animator_ = services.animators().create_animator(skeleton_);
 
@@ -584,10 +616,11 @@ void ShowcaseApplication::on_fixed_update(const FixedUpdateContext&) {
     if (snap.key_pressed(KeyCode::E)) { cycle_density(+1); }
 
     // -- UI panel toggles ------------------------------------
-    if (snap.key_pressed(KeyCode::F1)) { show_diagnostic_ = !show_diagnostic_; }
-    if (snap.key_pressed(KeyCode::F2)) { show_lighting_   = !show_lighting_;   }
-    if (snap.key_pressed(KeyCode::F3)) { show_animation_  = !show_animation_;  }
-    if (snap.key_pressed(KeyCode::F4)) { show_particles_  = !show_particles_;  }
+    if (snap.key_pressed(KeyCode::F1)) { show_diagnostic_   = !show_diagnostic_;   }
+    if (snap.key_pressed(KeyCode::F2)) { show_lighting_     = !show_lighting_;     }
+    if (snap.key_pressed(KeyCode::F3)) { show_animation_    = !show_animation_;    }
+    if (snap.key_pressed(KeyCode::F4)) { show_particles_    = !show_particles_;    }
+    if (snap.key_pressed(KeyCode::F5)) { show_render_modes_ = !show_render_modes_; }
 
     // -- Update socket-attached emitter transform ------------
     update_socket_emitter(*services_);
@@ -617,25 +650,46 @@ void ShowcaseApplication::on_frame(const FrameContext&) {
     if (model_loaded_) {
         const ModelResource* res = services_->assets().model(model_handle_);
         if (res) {
+            // Build joint palette once for the whole model (if skinned).
+            std::vector<Mat4> joint_palette;
+            if (model_has_skin_ && services_->animators().animator_valid(animator_)) {
+                auto& anim = services_->animators();
+                const std::uint32_t jcount = anim.joint_palette_count(animator_);
+                const JointPaletteEntry* pal = anim.joint_palette(animator_);
+                if (pal && jcount > 0) {
+                    joint_palette.resize(jcount);
+                    for (std::uint32_t ji = 0; ji < jcount; ++ji) {
+                        const JointPaletteEntry& e = pal[ji];
+                        // Convert row-major 3×4 palette entry to column-major Mat4.
+                        joint_palette[ji] = Mat4{
+                            Vec4{e.row0.x, e.row1.x, e.row2.x, 0.0f},
+                            Vec4{e.row0.y, e.row1.y, e.row2.y, 0.0f},
+                            Vec4{e.row0.z, e.row1.z, e.row2.z, 0.0f},
+                            Vec4{e.row0.w, e.row1.w, e.row2.w, 1.0f},
+                        };
+                    }
+                }
+            }
+
             for (const auto& prim : res->primitives) {
                 RenderSubmission sub;
                 sub.mesh        = prim.mesh;
-                sub.material    = services_->assets().fallback_material_instance();
-                sub.transform   = Mat4::identity();
+                sub.material    = prim.material_instance.is_valid()
+                                    ? prim.material_instance
+                                    : services_->assets().fallback_material_instance();
+                // Use the node's world transform from SceneSystem.
+                if (prim.node_index >= 0
+                        && static_cast<std::size_t>(prim.node_index) < node_entities_.size()
+                        && services_->scene().entity_valid(node_entities_[static_cast<std::size_t>(prim.node_index)])) {
+                    sub.transform = services_->scene().world_transform(
+                        node_entities_[static_cast<std::size_t>(prim.node_index)]);
+                }
                 sub.world_bounds = prim.bounds;
-                sub.visible     = true;
-                submissions_.push_back(sub);
+                sub.visible      = true;
+                sub.joint_palette = joint_palette;
+                submissions_.push_back(std::move(sub));
             }
         }
-    } else {
-        // Fallback: render the engine fallback mesh to prove rendering works
-        RenderSubmission sub;
-        sub.mesh        = services_->assets().fallback_mesh();
-        sub.material    = services_->assets().fallback_material_instance();
-        sub.transform   = Mat4::identity();
-        sub.world_bounds = Aabb::from_center_half({0, 0, 0}, {0.5f, 0.5f, 0.5f});
-        sub.visible     = true;
-        submissions_.push_back(sub);
     }
 
     // -- Bridge particle render data -------------------------
@@ -655,6 +709,7 @@ void ShowcaseApplication::on_frame(const FrameContext&) {
     view.include_debug     = show_diagnostic_;
     view.post_profile      = 0;
 
+    renderer.set_render_mode(render_mode_);
     (void)renderer.build_view(view, submissions_);
 
     // -- UiSystem diagnostic data ----------------------------
@@ -699,6 +754,7 @@ void ShowcaseApplication::on_imgui() noexcept {
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
 
+    imgui_render_mode_panel(*services_);
     imgui_lighting_panel(*services_);
     imgui_animation_panel(*services_);
     imgui_particle_panel(*services_);
@@ -710,6 +766,22 @@ void ShowcaseApplication::on_imgui() noexcept {
 }
 
 #if defined(SHOWCASE_HAS_IMGUI)
+
+void ShowcaseApplication::imgui_render_mode_panel(EngineServices& /*services*/) {
+    if (!show_render_modes_) { return; }
+    ImGui::SetNextWindowSize({320, 0}, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos({10, 10}, ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Render Mode [F5]", &show_render_modes_)) { ImGui::End(); return; }
+
+    static const char* const k_modes[] = {
+        "Wireframe",
+        "Solid (Lambert grey)",
+        "Textured (no lighting)",
+        "Full PBR",
+    };
+    ImGui::Combo("Mode", &render_mode_, k_modes, 4);
+    ImGui::End();
+}
 
 void ShowcaseApplication::imgui_lighting_panel(EngineServices& services) {
     if (!show_lighting_) { return; }

@@ -214,6 +214,31 @@ Status ClearFrameRenderer::initialize(
         glBindVertexArray(0);
     }
 
+    // Coordinate axes: X (red), Y (green), Z (blue), ±10 units from origin.
+    {
+        constexpr float k_len = 10.0f;
+        constexpr std::array<float, 18> axis_verts{
+            // X axis
+            -k_len, 0.0f, 0.0f,   k_len, 0.0f, 0.0f,
+            // Y axis
+            0.0f, -k_len, 0.0f,   0.0f,  k_len, 0.0f,
+            // Z axis
+            0.0f, 0.0f, -k_len,   0.0f,  0.0f,  k_len,
+        };
+
+        glGenVertexArrays(1, &axis_vertex_array_);
+        glBindVertexArray(axis_vertex_array_);
+        glGenBuffers(1, &axis_vertex_buffer_);
+        glBindBuffer(GL_ARRAY_BUFFER, axis_vertex_buffer_);
+        glBufferData(GL_ARRAY_BUFFER,
+            static_cast<GLsizeiptr>(sizeof(axis_verts)),
+            axis_verts.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * static_cast<int>(sizeof(float)), nullptr);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+    }
+
     const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     const std::string message = std::string("Portable shader pipeline ready; API: ")
         + (version != nullptr ? version : "unknown");
@@ -221,7 +246,7 @@ Status ClearFrameRenderer::initialize(
     return Status::success();
 }
 
-void ClearFrameRenderer::render(const double elapsed_seconds, const Mat4& view_proj) noexcept {
+void ClearFrameRenderer::render(const double elapsed_seconds, const Mat4& view_proj, const bool show_fallback_triangle) noexcept {
     const float pulse = 0.5F + 0.5F * static_cast<float>(std::sin(elapsed_seconds * 1.5));
 
     glViewport(0, 0, viewport_width_, viewport_height_);
@@ -241,10 +266,21 @@ void ClearFrameRenderer::render(const double elapsed_seconds, const Mat4& view_p
     glBindVertexArray(grid_vertex_array_);
     glDrawArrays(GL_LINES, 0, grid_vertex_count_);
 
-    // Animated triangle above the grid
-    glUniform4f(color_uniform_, 0.15F + 0.25F * pulse, 0.65F, 0.95F - 0.2F * pulse, 1.0F);
-    glBindVertexArray(vertex_array_);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    // Coordinate axes — each axis drawn separately with its own color
+    glBindVertexArray(axis_vertex_array_);
+    glUniform4f(color_uniform_, 0.85F, 0.15F, 0.15F, 1.0F);  // X — red
+    glDrawArrays(GL_LINES, 0, 2);
+    glUniform4f(color_uniform_, 0.15F, 0.75F, 0.15F, 1.0F);  // Y — green
+    glDrawArrays(GL_LINES, 2, 2);
+    glUniform4f(color_uniform_, 0.15F, 0.35F, 0.90F, 1.0F);  // Z — blue
+    glDrawArrays(GL_LINES, 4, 2);
+
+    // Animated triangle — only shown when no model geometry is being rendered
+    if (show_fallback_triangle) {
+        glUniform4f(color_uniform_, 0.15F + 0.25F * pulse, 0.65F, 0.95F - 0.2F * pulse, 1.0F);
+        glBindVertexArray(vertex_array_);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
 
     glBindVertexArray(0);
     glUseProgram(0);
@@ -252,6 +288,14 @@ void ClearFrameRenderer::render(const double elapsed_seconds, const Mat4& view_p
 }
 
 void ClearFrameRenderer::shutdown() noexcept {
+    if (axis_vertex_buffer_ != 0) {
+        glDeleteBuffers(1, &axis_vertex_buffer_);
+        axis_vertex_buffer_ = 0;
+    }
+    if (axis_vertex_array_ != 0) {
+        glDeleteVertexArrays(1, &axis_vertex_array_);
+        axis_vertex_array_ = 0;
+    }
     if (grid_vertex_buffer_ != 0) {
         glDeleteBuffers(1, &grid_vertex_buffer_);
         grid_vertex_buffer_ = 0;
@@ -284,6 +328,8 @@ unsigned int ClearFrameRenderer::live_resource_count() const noexcept {
     count += vertex_buffer_ != 0 ? 1U : 0U;
     count += grid_vertex_array_ != 0 ? 1U : 0U;
     count += grid_vertex_buffer_ != 0 ? 1U : 0U;
+    count += axis_vertex_array_ != 0 ? 1U : 0U;
+    count += axis_vertex_buffer_ != 0 ? 1U : 0U;
     return count;
 }
 

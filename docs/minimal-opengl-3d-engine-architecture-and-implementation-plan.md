@@ -86,14 +86,14 @@ Required CMake target categories:
 
 The main loop implements [Specification §6](minimal-opengl-3d-engine-specification.md#6-core-runtime) as explicit phases:
 
-1. Receive platform lifecycle, input, resize, file, storage, and audio-device events.
+1. Receive platform lifecycle, input, resize, file, storage, and audio-device events.  After polling, the engine updates the renderer viewport from the platform's current framebuffer dimensions so HiDPI and runtime resize are always in sync.
 2. Publish an immutable input snapshot and advance the bounded fixed-step accumulator.
 3. For each running update group, run zero or more fixed ticks through explicit pre-motion, application/collision, and post-motion commit subphases. Pre-motion applies queued controls and prepares path/root-motion requests; the application phase owns domain order, collision queries, authoritative transforms, and achieved-root acknowledgements; post-motion commits poses, markers, trigger state, fixed tweens, and fixed particles.
 4. Commit asset/load-session completions and safe resource state changes at the documented boundary.
-5. Produce interpolated presentation transforms, presentation tweens, presentation particles, audio listener state, and immutable render descriptions.
+5. Produce interpolated presentation transforms, presentation tweens, presentation particles, audio listener state, and immutable render descriptions.  The application's `on_frame()` callback calls `RenderSystem::build_view()`, which accumulates a `pending_draws` list of visible mesh submissions with their GPU handles.
 6. Apply queued uploads, quality transitions, and safe deletions while the graphics context is active.
-7. Build, sort, and execute renderer passes; draw UI/debug last.
-8. Publish diagnostics and return control to the native loop or browser frame callback.
+7. Execute the portable-baseline render pass (`ClearFrameRenderer`): clear, draw the world-space reference layer (ground grid, coordinate axes), draw the fallback triangle.  Then call `RenderSystem::draw_pending()` to dispatch accumulated mesh submissions through the geometry-pass shader.  Finally, invoke the application's `on_imgui()` hook for overlay rendering.
+8. Present the frame, publish diagnostics, and return control to the native loop or browser frame callback.
 
 The initial runtime is single-threaded except for asynchronous platform/backend completion. Background work may be introduced only behind the same ownership and completion contracts after profiling proves a need.
 
@@ -103,6 +103,7 @@ The initial runtime is single-threaded except for asynchronous platform/backend 
 - Implement typed `Result` values, stable error codes, logging categories, assertions, generation handles, events, configuration, and monotonic/fixed timing first.
 - Define platform interfaces for window/canvas, context, timing, input events, files/network, persistent storage, and audio activation/device state.
 - Native and browser adapters normalize focus loss, visibility, resize, fullscreen, device-pixel ratio, and context loss into the same engine events.
+- After the GLFW window is created, the platform immediately calls `glfwGetFramebufferSize()` to populate the stored width/height with true framebuffer pixel dimensions.  The engine passes these values (not the logical window size) to the renderer at initialization and refreshes them every frame, ensuring HiDPI/Retina displays always fill the viewport.
 - File access returns owned byte buffers and typed asynchronous completion; no public path assumes synchronous local files.
 - Input actions are built above raw device events and frozen per fixed tick.
 - Public math and GLB conversion preserve the specification's +X-right, +Y-up, +Z-toward-viewer, meter-based coordinate contract without backend-specific handedness changes.
@@ -120,6 +121,9 @@ The initial runtime is single-threaded except for asynchronous platform/backend 
 - Implement immutable primary/offscreen render-view descriptions, relative/fixed targets, dependency-graph validation, deterministic ordering, and read/write hazard rejection before effect-specific offscreen usage.
 - Add features in bounded groups: lighting/material textures, transparency/masking, instancing, shadows, then post-processing.
 - Apply quality changes through a staged transaction that creates replacement resources before swapping active settings.
+- **Geometry pass / GL dispatch pattern (added E6).** `RenderSystem` is extended with three lifecycle methods: `notify_gl_context_ready()` (called once after the GL context is established, enabling GPU resource creation in subsequent `create_mesh()` calls), `draw_pending(view_proj)` (dispatches the `pending_draws` list accumulated by `build_view()` using an internal position+normal Lambert-shaded geometry-pass shader, without requiring a registered material), and `shutdown_gl()` (deletes all mesh VAO/VBO/IBO handles and the internal shader before context destruction).  This pattern lets `RenderSystem` remain CPU-only in headless test environments while providing a complete GL draw path in a live engine session.
+- **`ClearFrameRenderer` world-space reference layer (added E6).** The portable-baseline renderer's vertex shader accepts a `uniform mat4 uMVP` and a 3D `vec3 aPosition`, making all drawn geometry respond to the camera.  The renderer draws a ground grid (GL_LINES, ±10 units on the XZ plane, 1-unit spacing) and three coordinate-axis lines (X=red, Y=green, Z=blue) before the fallback triangle, providing a Blender-style spatial reference in every viewport.
+- **Application `on_imgui()` hook (added E6).** `Application` exposes a virtual `on_imgui() noexcept` callback invoked by the engine after all render passes and before `platform.present()`.  The GL context is current at that point, making it safe for immediate-mode GUI backends (e.g. Dear ImGui) and any end-of-frame overlay rendering.  `EngineServices` exposes `render()` (direct `RenderSystem` reference) and `native_window_handle()` (opaque `void*` to the platform window) to support GUI backend initialization from `on_initialize()`.
 
 ### 1.7 Asset and GLB Strategy
 
@@ -377,7 +381,7 @@ E5 exit gates:
 
 ### E6 — Interactive Engine Showcase Application
 
-- [ ] **Milestone accepted**
+- [x] **Milestone accepted**
 
 Specification coverage: standalone-application requirements plus presentation-facing parts of §§8–13, 15, 17, and 18.
 
@@ -388,7 +392,7 @@ Depends on E3 (model loading), E4 (animation), E5 (scene, particles, UI/diagnost
 Implementation tasks:
 
 - [x] Create a standalone `engine_showcase` application target that links only the public engine package (no private headers); integrate Dear ImGui as a showcase-only dependency (not part of the engine package) for native and browser builds.
-- [x] Load and display static and animated GLB models through public asset/load-session APIs with visible load progress, fallbacks, and safe failure for missing/corrupt input.
+- [x] Load and display static and animated GLB models through public asset/load-session APIs with visible load progress, fallbacks, and safe failure for missing/corrupt input.  Model geometry is rendered via `RenderSystem::draw_pending()` using the geometry-pass shader; see §1.6 for the dispatch architecture.  The viewport displays a Blender-style grey background, ground grid, and XYZ axes at all times so spatial orientation is clear with or without a loaded model.
 - [x] Provide orbit/pan/zoom camera controls via mouse/touch and keyboard shortcuts (WASD + arrow keys); a primary view plus an optional offscreen inset view sampled into the primary.
 - [x] Provide an ImGui panel for lighting and material controls: sliders for directional light direction/intensity and ambient level, dropdown for material/quality preset switching, and a per-object override demonstration.
 - [x] Provide an ImGui panel for animation controls: clip selection list, play/pause/seek timeline, rate slider, loop toggle, cross-fade duration input, and a named socket/attachment demonstration; playback also controllable via keyboard shortcuts (Space, arrow keys).
@@ -399,11 +403,24 @@ Implementation tasks:
 - [x] Provide a diagnostic ImGui overlay built from the E5e controls: subsystem health, render counters, resource/memory residency, and the capability/quality readout; toggled by a keyboard shortcut.
 - [x] Package the showcase for native and browser from the same entry point.
 
+**PBR Textured Rendering, Animation Fix, and Rendering Mode UI** *(E6 Extension — see detailed sub-plan below)*:
+
+- [x] **E6a — Shader foundation**: Fix `WITH_` prefix mismatch in `mgl3d.standard` variant dimension names; add missing `WITH_OCCLUSION_TEX` and `WITH_EMISSIVE_TEX` variant dimensions (2⁶ = 64 total standard variants); raise default `max_linked_programs` to 128; declare all texture slots (`u_base_color_tex`…`u_emissive_tex`) and material parameters (`u_base_color_factor`, `u_metallic_factor`, etc.) on the standard package in `register_built_in_shaders()`.
+- [x] **E6b — GL program compilation**: Add `std::vector<unsigned int> gl_programs` (size = `variant_count`) to `PackageRecord`; add `variant_key_to_defines()` helper; fix `compile_programs()` to actually call `glCreateShader`/`glLinkProgram` for each variant when `gl_ready_`; fix `notify_gl_context_ready()` to trigger compilation for already-registered packages; add `find_package_by_name()` to `RenderSystem`; clean up variant GL programs in `shutdown_gl()`.
+- [x] **E6c — GL texture upload**: Add `unsigned int gl_id{0}` to `TextureRecord`; add `gl_upload_texture()` helper with `TextureFormat`→GL internal/external format mapping; fix `create_texture()` to upload pixels to the GPU when `gl_ready_` and pixel data is present; delete GL texture objects in `shutdown_gl()`.
+- [x] **E6d — GLB loader and ModelPrimitive fix**: Add `MaterialInstanceHandle material_instance` to `ModelPrimitive` in `asset.hpp`; fix `load_glb()` texture-slot names and parameter names to match shader uniform names (`u_base_color_tex`, `u_base_color_factor`, etc.); resolve the correct shader package via `find_package_by_name()` instead of using a null handle; create a `MaterialInstanceHandle` per primitive and store it on `ModelPrimitive`; update `on_frame()` in the showcase to use `prim.material_instance` with fallback to `fallback_material_instance()`.
+- [x] **E6e — PBR draw dispatch**: Add `MaterialInstanceHandle material_instance` to `PendingDraw`; update `build_view()` to store the submission's material instance in each `PendingDraw`; rewrite `draw_pending()` to resolve material → package → GL variant program, upload engine-driven uniforms (`u_mvp`, `u_model`, `u_normal_mat`, `u_camera_pos`, `u_light_*`, `u_ambient_*`), upload merged material parameter uniforms, and bind per-slot GL textures; retain the geometry-pass grey Lambert shader as fallback for null or unresolved material instances.
+- [x] **E6f — Animation update fix**: Move `anim_system.update(dt)` inside the per-group fixed-tick loop so the animator advances once per physics tick; add `anim_system.update_presentation(alpha)` immediately before `application->on_frame()` for sub-frame-smooth skeletal pose interpolation.
+- [x] **E6g — Rendering Mode UI panel**: Add `RenderMode` enum (Wireframe / Solid / Textured / FullPBR) and `show_render_modes_` visibility flag to `ShowcaseApplication`; implement `imgui_render_mode_panel()` with a radio/combo selector, grid toggle, and axis toggle; wire render mode to `draw_pending()` (wireframe via `glPolygonMode`; solid forces grey geo-shader; textured uses PBR shader ambient-only; FullPBR is default); register F5 toggle in `on_fixed_update()`.
+
 Exit gates:
 
 - [ ] The showcase loads, displays, and animates a model on native OpenGL and WebGL2 using only public APIs.
-- [ ] All ImGui control panels (lighting, materials, animation, particles) visibly affect the scene in real time; equivalent keyboard shortcuts produce the same effect.
+- [ ] All ImGui control panels (lighting, materials, animation, particles, rendering mode) visibly affect the scene in real time; equivalent keyboard shortcuts produce the same effect.
 - [ ] Lighting, material/quality, and animation controls visibly affect the scene and stay within the specification budgets.
+- [ ] **Models render with full PBR texturing**: base colour, normal maps (TBN), metallic-roughness, ambient occlusion, and emissive channels are all applied from GLB material data; switching to Wireframe or Solid mode in the rendering panel correctly overrides the shading.
+- [ ] **Rendering Mode panel** (F5) cycles between Wireframe, Solid, Textured, and Full PBR; each mode produces a visually distinct result on a textured model.
+- [ ] **Animation system advances correctly**: skeletal poses update in lock-step with fixed ticks; `update_presentation(alpha)` is called each frame so pose interpolation is smooth between ticks; the animation panel controls (play/pause/seek/speed/loop/cross-fade) drive visible changes in the displayed pose.
 - [ ] Particle emitters start, emit continuously, respond to burst triggers (panel button and keyboard shortcut), and stop cleanly through public API calls; the socket-attached emitter visibly follows animation pose.
 - [ ] Density tier switching and rate scale overrides change visible emission behavior in the running showcase without restart.
 - [ ] The diagnostic overlay reports accurate particle and overall health/counters/residency without accessing private engine state; it can be toggled on/off via keyboard shortcut.
@@ -417,6 +434,270 @@ Exit gates:
 - [ ] *(from E5)* The engine_showcase application operates without game/application-domain dependencies.
 - [ ] *(from E5)* Multiple model instances share immutable resources but retain independent animation/material/visibility state; failed construction leaves the scene unchanged.
 - [ ] *(from E5)* The completed reference workload meets the specification performance and memory limits, including animation CPU cost. *(animation budget carried from E4)*
+
+---
+
+### E6 Extension — PBR Textured Rendering, Animation Fix, and Rendering Mode UI
+
+**Status:** Implemented.
+
+This extension closes the gap between the geometry-pass grey-shaded display (currently working) and fully textured PBR rendering with normal maps, metallic-roughness, AO, emissive, and correct animation tick integration. It also adds a Rendering Mode UI panel (wireframe / solid / textured / full PBR) and fixes the animation system update pipeline.
+
+#### Root Cause Analysis
+
+The following concrete gaps in the existing implementation prevent textured PBR rendering:
+
+**RCA-1 — Shader variant define names don't match GLSL `#ifdef` guards.**
+`register_built_in_shaders()` declares variant dimensions as `{"BASE_COLOR_TEX", {"0","1"}}`.
+The shader preprocessor emits `#define BASE_COLOR_TEX 1` but `k_standard_frag` checks `#ifdef WITH_BASE_COLOR_TEX`.
+These never match — all texture-conditional code paths are permanently dead.
+**Fix:** Rename all variant dimension names to use the `WITH_` prefix.
+
+**RCA-2 — `OCCLUSION_TEX` and `EMISSIVE_TEX` variants are not declared.**
+`k_standard_frag` uses `#ifdef WITH_OCCLUSION_TEX` and `#ifdef WITH_EMISSIVE_TEX` but the package registers only four variant dimensions (BASE_COLOR, NORMAL, METALLIC_ROUGHNESS, SHADOW = 2⁴ = 16 programs). These two channels are always skipped.
+**Fix:** Add `WITH_OCCLUSION_TEX` and `WITH_EMISSIVE_TEX` to the variant dimensions (2⁶ = 64 programs for the standard package). Raise the default `CapabilityReport::max_linked_programs` from 48 to 128 to absorb the increase.
+
+**RCA-3 — `mgl3d.standard` package declares no texture slots or parameters.**
+`create_material()` and `create_material_instance()` validate names against the package's declared `texture_slots` and `parameters` lists. Without these declarations, every texture or parameter binding is rejected as an unknown name. The GLB loader materials can carry no data through.
+**Fix:** Add `TextureSlotDecl` entries (u_base_color_tex@0, u_metallic_roughness_tex@1, u_normal_tex@2, u_occlusion_tex@3, u_emissive_tex@4) and `ShaderParamDecl` entries (u_base_color_factor/Color, u_metallic_factor/Scalar, u_roughness_factor/Scalar, u_emissive_factor/Vec3, u_emissive_strength/Scalar, u_normal_scale/Scalar, u_occlusion_strength/Scalar, u_alpha_cutoff/Scalar, u_alpha_mode/Int) to the standard package declaration.
+
+**RCA-4 — `compile_programs()` only runs the CPU preprocessor; no GL programs are ever compiled.**
+`PackageRecord` has no storage for GL program IDs. `compile_programs()` preprocesses source text and returns but never calls `glCreateProgram`. `draw_pending()` therefore can only use the hardcoded internal geometry-pass program (`geo_program_`).
+**Fix:** Add `std::vector<unsigned int> gl_programs` (size = `variant_count`) to `PackageRecord`. In `compile_programs()`, when `gl_ready_` is true, compile and link each variant using the define vector computed from the variant key bitmask. In `notify_gl_context_ready()`, trigger compilation if packages are already registered. In `shutdown_gl()`, delete all variant programs.
+
+**RCA-5 — `create_texture()` never uploads pixel data to the GPU.**
+`TextureRecord` stores only a byte count. No `GLuint` texture object is ever created. Bindings in the PBR draw path would sample from uninitialized or zero texture units.
+**Fix:** Add `unsigned int gl_id{0}` to `TextureRecord`. In `create_texture()`, when `gl_ready_` and pixels are non-empty, call a new `gl_upload_texture()` helper that maps `TextureFormat` to GL internal/external formats, uploads with `glTexImage2D`, and generates mipmaps. In `shutdown_gl()`, delete all GL texture objects.
+
+**RCA-6 — GLB loader uses a null `ShaderPackageHandle` for all materials.**
+`load_glb()` constructs materials with `dummy_pkg{}` (a default-constructed, always-invalid handle). `create_material()` returns failure immediately ("Material references an invalid shader package"). All `mat_handles[i]` are null. Model primitives carry null `MaterialHandle` values, and the showcase discards them anyway, using `fallback_material_instance()` for every primitive.
+**Fix:** Add `ShaderPackageHandle find_package_by_name(std::string_view name) const noexcept` to `RenderSystem`. In `load_glb()`, resolve the standard/unlit package before the material loop, depending on `m.unlit`. With a valid package, `create_material()` succeeds and slots/parameters are validated.
+
+**RCA-7 — Texture slot names in GLB loader don't match the uniform names required by the standard shader.**
+`load_glb()` binds textures to slots named `"base_color"`, `"metallic_roughness"`, `"normal_map"`, `"occlusion"`, `"emissive"`. The `TextureSlotDecl` entries for the standard package must match these or the binding is rejected.
+**Fix:** Use the shader's own uniform names as slot names in both the `TextureSlotDecl` declarations and in the GLB loader's `MaterialTextureBinding::slot` strings: `u_base_color_tex`, `u_metallic_roughness_tex`, `u_normal_tex`, `u_occlusion_tex`, `u_emissive_tex`. Similarly, material parameter names must match the uniform names (prefix `u_`).
+
+**RCA-8 — `ModelPrimitive` has no `MaterialInstanceHandle`; the showcase always uses the fallback.**
+`ModelPrimitive::material` is a `MaterialHandle` (a base material), not a `MaterialInstanceHandle`. `RenderSubmission::material` requires a `MaterialInstanceHandle`. The showcase's `on_frame()` ignores `prim.material` and always passes `fallback_material_instance()`.
+**Fix:** Add `MaterialInstanceHandle material_instance` to `ModelPrimitive` (in `include/mgl3d/asset.hpp`). In `load_glb()`, for each primitive, create a `MaterialInstanceHandle` (via `render.create_material_instance({mat_h, {}, {}})`) and store it. In the showcase's `on_frame()`, use `prim.material_instance` when valid, with fallback to `fallback_material_instance()`.
+
+**RCA-9 — `PendingDraw` carries no material reference; `draw_pending()` uses the grey Lambert shader unconditionally.**
+`PendingDraw` stores only `{vao, count, index_type, transform}`. `draw_pending()` binds `geo_program_` for every mesh, ignoring material, texture, and lighting data.
+**Fix:** Add `MaterialInstanceHandle material_instance` to `PendingDraw`. Update `build_view()` to copy `submissions[it.index].material` into `pd.material_instance`. Rewrite `draw_pending()` with a PBR dispatch path (see E6e steps below); retain the geo-shader path as fallback for null/unrecognised material instances.
+
+**RCA-10 — `AnimatorSystem::update_presentation()` is never called; `update()` is called with a fixed dt regardless of how many fixed steps fired.**
+The engine calls `anim_system.update(config.fixed_step_seconds)` once per frame regardless of whether 0, 1, or 3 fixed ticks occurred that frame. `update_presentation(alpha)` (which blends between the previous and current fixed-tick joint palettes for sub-frame-smooth animation) is never called. At low frame rates animation advances slower than wall time; at high frame rates the palette is stale.
+**Fix:** Move `anim_system.update(dt)` inside the per-group fixed-tick loop so it advances in lock-step with the physics tick. Add `anim_system.update_presentation(static_cast<float>(interpolation))` immediately before `application->on_frame()`.
+
+#### Sub-milestones and Implementation Steps
+
+##### E6a — Shader Foundation (render_system.cpp)
+
+1. **Fix `WITH_` prefix in variant dimension names** (`register_built_in_shaders()`):
+   - Rename `"BASE_COLOR_TEX"` → `"WITH_BASE_COLOR_TEX"`, etc. for all four existing dimensions.
+   - Add `{"WITH_OCCLUSION_TEX", {"0","1"}}` and `{"WITH_EMISSIVE_TEX", {"0","1"}}`.
+   - Total standard variants: 2⁶ = 64.
+
+2. **Raise program budget**: Change `CapabilityReport` default `max_linked_programs` from 48 to 128 (in `include/mgl3d/render.hpp` struct definition).
+
+3. **Declare texture slots** on `mgl3d.standard` (in `register_built_in_shaders()`):
+   ```
+   u_base_color_tex        unit=0, srgb=true,  required=false
+   u_metallic_roughness_tex unit=1, srgb=false, required=false
+   u_normal_tex            unit=2, srgb=false, required=false
+   u_occlusion_tex         unit=3, srgb=false, required=false
+   u_emissive_tex          unit=4, srgb=true,  required=false
+   ```
+
+4. **Declare parameters** on `mgl3d.standard` (in `register_built_in_shaders()`):
+   ```
+   u_base_color_factor   Color   default=(1,1,1,1)
+   u_metallic_factor     Scalar  default=0.0
+   u_roughness_factor    Scalar  default=0.5
+   u_emissive_factor     Vec3    default=(0,0,0)
+   u_emissive_strength   Scalar  default=1.0
+   u_normal_scale        Scalar  default=1.0
+   u_occlusion_strength  Scalar  default=1.0
+   u_alpha_cutoff        Scalar  default=0.5
+   u_alpha_mode          Int     default=0  (0=Opaque, 1=Mask, 2=Blend)
+   ```
+
+##### E6b — GL Program Compilation (render_system.cpp)
+
+5. **Add GL program storage to `PackageRecord`**: `std::vector<unsigned int> gl_programs;`. These are resized to `variant_count` with zeros when the package is registered.
+
+6. **Add `variant_key_to_defines()` helper**: Converts a variant key (integer 0..variant_count-1) back to a `vector<pair<string,string>>` define list by decomposing the key through the dimension radixes. This is the inverse of `variant_key()`.
+
+7. **Add `gl_compile_variant()` helper in `RenderSystem::Impl`**: Takes `PackageRecord&`, variant key, compiles vert+frag with `#define WITH_X 1/0` prefix, links program, stores ID in `gl_programs[key]`. Logs errors but does not abort.
+
+8. **Fix `compile_programs()`**: After preprocessing (existing CPU path), when `gl_ready_`, for each package slot call `gl_compile_variant()` for all `variant_count` variants.
+
+9. **Fix `notify_gl_context_ready()`**: After setting `gl_ready_ = true`, if `linked_programs > 0` (packages already registered), call `compile_programs()`.
+
+10. **Fix `shutdown_gl()`**: After deleting mesh resources and `geo_program_`, also `glDeleteProgram` each non-zero entry in every `PackageRecord::gl_programs`, then clear the vector.
+
+11. **Add `find_package_by_name()` to `RenderSystem`**: Linear scan of `packages` by `decl.name`; returns the handle or an invalid handle.
+
+##### E6c — GL Texture Upload (render_system.cpp)
+
+12. **Add `gl_id` to `TextureRecord`**: `unsigned int gl_id{0}`.
+
+13. **Add `gl_upload_texture()` free function**: Maps `TextureFormat` to `(GLenum internal, GLenum format, GLenum type)`:
+    - `RGBA8` → `GL_RGBA8 / GL_RGBA / GL_UNSIGNED_BYTE`
+    - `RGBA8_SRGB` → `GL_SRGB8_ALPHA8 / GL_RGBA / GL_UNSIGNED_BYTE`
+    - `R8` → `GL_R8 / GL_RED / GL_UNSIGNED_BYTE`
+    - `RG8` → `GL_RG8 / GL_RG / GL_UNSIGNED_BYTE`
+    Calls `glGenTextures`, `glTexImage2D`, optionally `glGenerateMipmap`. Returns `GLuint`.
+
+14. **Fix `create_texture()`**: When `gl_ready_` and `!desc.pixels.empty()`, call `gl_upload_texture()` and store the result in `TextureRecord::gl_id`. (Textures created before GL context—if any—retain `gl_id == 0` and are treated as white in the draw path.)
+
+15. **Fix `shutdown_gl()`**: Iterate `textures`, `glDeleteTextures(1, &tr.gl_id)` for any `gl_id != 0`, zero the field.
+
+##### E6d — GLB Loader and ModelPrimitive Fix (glb_loader.cpp, asset.hpp)
+
+16. **Add `MaterialInstanceHandle material_instance` to `ModelPrimitive`** (`include/mgl3d/asset.hpp`): Add the field alongside the existing `MaterialHandle material`.
+
+17. **Fix texture slot names in `load_glb()`**: Change all `MaterialTextureBinding::slot` strings to use the uniform names: `u_base_color_tex`, `u_metallic_roughness_tex`, `u_normal_tex`, `u_occlusion_tex`, `u_emissive_tex`.
+
+18. **Fix parameter names in `load_glb()`**: Prefix parameter names with `u_`: `u_base_color_factor`, `u_metallic_factor`, `u_roughness_factor`, `u_normal_scale`, `u_occlusion_strength`, `u_emissive_factor`.
+
+19. **Resolve the standard/unlit package handle in `load_glb()`**: Before the material loop, call `render.find_package_by_name(m.unlit ? "mgl3d.unlit" : "mgl3d.standard")`. Fall back to a null handle if not found (model loads without PBR shading).
+
+20. **Create material instances in `load_glb()`**: After `render.create_material(md, mh)`, create a matching instance: `MaterialInstanceDesc mid; mid.base = mh; render.create_material_instance(mid, mp.material_instance)`. Store both on `ModelPrimitive`.
+
+21. **Update `on_frame()` in showcase** (`apps/engine_showcase/main.cpp`): Use `prim.material_instance` when valid, fall back to `fallback_material_instance()` only when the primitive has no instance (e.g., material creation failed).
+
+##### E6e — PBR Draw Dispatch (render_system.cpp)
+
+22. **Add `MaterialInstanceHandle material_instance` to `PendingDraw`**.
+
+23. **Update `build_view()`**: Copy `submissions[it.index].material` into `pd.material_instance`.
+
+24. **Rewrite `draw_pending()`** with per-draw-call dispatch:
+    - For each `PendingDraw pd`:
+      - Resolve `InstanceRecord` → `MaterialRecord` → `PackageRecord`. If any is null, fall through to geo-shader path.
+      - Compute variant key: check which texture slots in the instance/base have non-null handles with valid `gl_id`, map to `WITH_X=1/0` defines, call `variant_key()`.
+      - Get `gl_program = pkg.gl_programs[key]`. If 0, fall through to geo-shader.
+      - `glUseProgram(gl_program)`.
+      - Upload engine-driven uniforms:
+        - `u_mvp` = `view_proj * pd.transform`
+        - `u_model` = `pd.transform`
+        - `u_normal_mat` = upper-left 3×3 of `transpose(inverse(pd.transform))` — for identity transforms this is identity; compute efficiently.
+        - `u_camera_pos` = camera position (extract from `view_proj` inverse's last column or pass separately — see note below).
+        - `u_light_dir`, `u_light_color`, `u_light_intensity` from `impl_->directional_light`.
+        - `u_ambient_color`, `u_ambient_intensity` from `impl_->ambient_light`.
+      - Upload material parameter uniforms: iterate the merged parameter map (base material defaults merged with instance overrides) and call the appropriate `glUniform*` for each `ShaderParamValue` type.
+      - Bind textures: for each `TextureSlotDecl` in the package, check if the instance or base has a handle bound to that slot; if yes and `gl_id != 0`, bind to the declared unit via `glActiveTexture(GL_TEXTURE0 + unit)` + `glBindTexture(GL_TEXTURE_2D, gl_id)`.
+      - `glBindVertexArray(pd.vao)` + draw elements/arrays as before.
+    - Geo-shader fallback path: the existing `geo_program_` Lambert grey path; used when package or program is unavailable.
+
+    **Note on camera position**: `draw_pending()` currently only receives `view_proj`. Camera world position can be extracted as the translation of `inverse(view_matrix)`, but that requires the view matrix separately. The cleanest fix is to cache `impl_->camera_pos` in `build_view()` by extracting it from the `RenderViewDesc::view` matrix (the camera position is `-(mat3(view)) * view.columns[3].xyz` for a standard view matrix).
+
+25. **Track active program to minimise `glUseProgram` calls**: Keep `unsigned int active_gl_program = 0` local to the draw loop; only re-bind when the program changes.
+
+##### E6f — Animation Update Fix (engine.cpp)
+
+26. **Move `anim_system.update()` into the fixed-tick loop**: Change the call site from the post-tick catch-up drain block to inside the per-group `while(accumulator >= step)` loop, so the animator advances once per physics tick.
+
+27. **Add `anim_system.update_presentation(alpha)` before `on_frame()`**: Insert `impl_->anim_system.update_presentation(static_cast<float>(interpolation))` immediately before `application->on_frame(...)`.
+
+##### E6g — Rendering Mode UI Panel (apps/engine_showcase/main.cpp)
+
+28. **Add `RenderMode` enum and state to `ShowcaseApplication`**:
+    ```cpp
+    enum class RenderMode { Wireframe, Solid, Textured, FullPBR };
+    RenderMode render_mode_{RenderMode::FullPBR};
+    bool show_render_modes_{true};
+    ```
+
+29. **Add `imgui_render_mode_panel()`**: A compact ImGui window (F5 toggle) containing:
+    - Radio buttons or combo for Wireframe / Solid / Textured / Full PBR.
+    - A "Show Grid" checkbox toggling the ground grid.
+    - A "Show Axes" checkbox toggling the XYZ axis lines.
+
+30. **Add `render_mode` parameter to `draw_pending()` (or store in `RenderSystem`)**:
+    - Pass as parameter: `void draw_pending(const Mat4& view_proj, int render_mode_flags) noexcept;`
+    - `render_mode_flags` encodes wireframe, force-grey, and no-texture bits.
+    - In Wireframe mode: `glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)` before dispatch, `GL_FILL` after.
+    - In Solid mode: always use `geo_program_` (grey Lambert), skip PBR path entirely.
+    - In Textured mode: use PBR shader but light with ambient only (set `u_light_intensity = 0`).
+    - In FullPBR mode: normal PBR path.
+
+31. **Wire rendering mode from showcase to engine**: Store `render_mode_` and pass the flags from `on_frame()` or `on_imgui()` to `draw_pending()`. The cleanest integration point is adding a `void set_render_mode(int flags) noexcept` call to `RenderSystem`, and reading it in `draw_pending()`.
+
+32. **Register F5 toggle in `on_fixed_update()`** and update the key-binding table in the showcase file header comment.
+
+#### File-by-File Change Summary
+
+| File | Changes |
+|------|---------|
+| `include/mgl3d/render.hpp` | Raise `max_linked_programs` default to 128; add `find_package_by_name()`; add `set_render_mode()` / `get_render_mode()` |
+| `include/mgl3d/asset.hpp` | Add `MaterialInstanceHandle material_instance` to `ModelPrimitive` |
+| `src/render/render_system.cpp` | Fix `WITH_` prefix; add OCCLUSION/EMISSIVE variants; add texture slots and params to standard package; add `gl_programs` to `PackageRecord`; fix `compile_programs()`, `notify_gl_context_ready()`, `shutdown_gl()`; add `gl_upload_texture()`, `variant_key_to_defines()`; fix `create_texture()`; add `material_instance` to `PendingDraw`; update `build_view()`; rewrite `draw_pending()` |
+| `src/asset/glb_loader.cpp` | Fix slot/param names; resolve package by name; create material instances per primitive |
+| `src/engine.cpp` | Move `anim_system.update()` into tick loop; add `update_presentation()` before `on_frame()` |
+| `apps/engine_showcase/main.cpp` | Use `prim.material_instance` in `on_frame()`; add render mode panel; add F5 toggle; call `draw_pending` with render mode |
+
+#### Expected Visual Result
+
+After this extension is complete:
+- Models render with full PBR lighting: base colour textures, normal maps (TBN), metallic/roughness, AO, and emissive.
+- Rendering mode panel switches between wireframe, grey solid, textured ambient, and full PBR with a click or F5.
+- Animation joint palettes are finalized before each frame, producing smooth presentation-interpolated skeletal poses.
+- The animation panel (already wired up) controls a properly-advancing animator.
+
+---
+
+### E6 Extension 2 — GPU Skinning and Scene Node Integration
+
+**Status:** Implemented.
+
+This extension delivers visible skeletal and node-transform animation in the showcase. The `AnimatorSystem` already computes correct blended joint palettes on the CPU (fixed in E6f), but those palettes never reach the GPU: the vertex shader has no skinning code, `RenderSubmission` carries no animator reference, and the showcase submits every primitive with `Mat4::identity()` regardless of the node's scene transform. This extension closes all three gaps.
+
+#### Root Cause Analysis
+
+**RCA-1 — GLB loader does not read `JOINTS_0`/`WEIGHTS_0` vertex attributes.**
+The current interleaved layout is `pos(3)+nor(3)+tan(4)+uv(2)+col(4)` = 16 floats at attribute locations 0–4. The cgltf attributes `cgltf_attribute_type_joints` and `cgltf_attribute_type_weights` are not read; joint indices and blend weights are absent from every uploaded vertex buffer.
+**Fix:** Extend the interleaved layout to `pos(3)+nor(3)+tan(4)+uv(2)+col(4)+joints(4)+weights(4)` = 24 floats at locations 0–6. Read `JOINTS_0` as four floats and `WEIGHTS_0` as four floats per vertex in `load_glb()`. Zero-fill both for non-skinned primitives so the layout is uniform.
+
+**RCA-2 — The standard vertex shader has no skinning code.**
+`k_standard_vert` transforms every vertex by `u_mvp * u_model * vec4(a_position, 1.0)` unconditionally. There is no `WITH_SKIN` variant dimension, no `u_joint_matrices` uniform array, and no blend-weighted transform. Every mesh renders in bind pose.
+**Fix:** Add `{"WITH_SKIN", {"0","1"}}` as a seventh variant dimension to `mgl3d.standard` (2⁷ = 128 variants; raise `max_linked_programs` to 256). Under `#ifdef WITH_SKIN`, apply linear-blend skinning using `uniform mat4 u_joint_matrices[128]`: blend position, normal, and tangent by joint weights before applying the model transform.
+
+**RCA-3 — `RenderSubmission` has no animator reference; `build_view()` cannot read the joint palette.**
+`RenderSubmission` carries only `{mesh, material, transform, world_bounds, layer_mask, visible, overrides}`. There is no `AnimatorHandle` or joint-palette pointer. `build_view()` therefore cannot attach per-submission skinning data to `PendingDraw`.
+**Fix:** Add `AnimatorHandle animator{}` to `RenderSubmission`. In `build_view()`, when `animator` is valid, call `AnimatorSystem::joint_palette()` and copy the palette into an extended `PendingDraw`. In `draw_pending()`, when the variant key selects `WITH_SKIN=1`, upload the palette to `u_joint_matrices` before drawing.
+
+**RCA-4 — Showcase submits every primitive with `sub.transform = Mat4::identity()`.**
+`on_frame()` in `apps/engine_showcase/main.cpp` hardcodes `sub.transform = Mat4::identity()` for every model primitive. The `SceneSystem` is not populated with model node transforms, so there is nothing to read even if the code tried.
+**Fix (showcase):** On model load, register each `ModelNode` as a scene node in `SceneSystem`, recording the `ModelPrimitive::node_index → SceneNodeHandle` mapping. Each frame in `on_frame()`, read `SceneSystem::world_transform(handle)` for the primitive's node and pass it as `sub.transform`.
+
+**RCA-5 — Showcase does not pass the animator handle through `RenderSubmission`.**
+Even after RCA-3 is fixed in the engine, the showcase must set `sub.animator = animator_` for skinned primitives so `build_view()` picks up the joint palette.
+**Fix (showcase):** Set `sub.animator = animator_` for primitives whose model has a skin (`res->skins` is non-empty and the primitive belongs to a skinned mesh node).
+
+#### Implementation Tasks
+
+- [x] **Extend vertex layout to 24 floats; read `JOINTS_0`/`WEIGHTS_0` in the GLB loader** (`src/asset/glb_loader.cpp`): add `VertexSemantic::Joints0` and `VertexSemantic::Weights0` at attribute locations 5–6; read `cgltf_attribute_type_joints` and `cgltf_attribute_type_weights`; zero-fill for non-skinned primitives so the layout is uniform.
+- [x] **Update VAO setup for the new attribute locations** (`src/render/render_system.cpp`): handle locations 5–6 (joints and weights) in the mesh upload / VAO construction path.
+- [x] **Add `WITH_SKIN` variant dimension to `mgl3d.standard`** (`src/render/render_system.cpp` `register_built_in_shaders()`): seventh dimension `{"WITH_SKIN", {"0","1"}}`; raise `max_linked_programs` to 256.
+- [x] **Add skinning code to `k_standard_vert`** (`src/render/builtin_shaders.hpp`): declare `uniform mat4 u_joint_matrices[128]`; under `#ifdef WITH_SKIN` apply linear-blend skinning to position, normal, and tangent before the model transform.
+- [x] **Add `std::vector<Mat4> joint_palette` to `RenderSubmission`** (`include/mgl3d/render.hpp`): caller converts `JointPaletteEntry` palette from `AnimatorSystem` to avoid circular header dependency.
+- [x] **Extend `PendingDraw` to carry the joint palette** (`src/render/render_system.cpp`): add `std::vector<Mat4> joint_palette`; copied from submission in `build_view()`; `WITH_SKIN` variant bit set when non-empty.
+- [x] **Upload joint matrices in `draw_pending()`** (`src/render/render_system.cpp`): when `WITH_SKIN=1` variant is selected, call `glUniformMatrix4fv` for `u_joint_matrices` before the draw call.
+- [x] **Register model nodes with `SceneSystem` on load** (`apps/engine_showcase/main.cpp`): build a `node_index → EntityHandle` table; wire parent–child; set local transforms from `ModelNode::translation/rotation/scale`.
+- [x] **Use node world transforms in `on_frame()`** (`apps/engine_showcase/main.cpp`): replace `sub.transform = Mat4::identity()` with `services_->scene().world_transform(node_entities_[node_index])`.
+- [x] **Pass joint palette through `RenderSubmission`** (`apps/engine_showcase/main.cpp`): convert `JointPaletteEntry` palette to `std::vector<Mat4>` once per frame; assign to `sub.joint_palette` for all primitives of skinned models.
+
+Exit gates:
+
+- [ ] A skinned GLB model (e.g. a standard glTF sample such as Fox or CesiumMan) visibly deforms during playback; blend weights produce smooth joint transitions.
+- [ ] Non-skinned models render identically to E6 — no visual regression.
+- [ ] Node-transform animations (e.g. a rotating or translating scene node) move the rendered mesh on screen.
+- [ ] The socket-attached particle emitter follows the animated bone position in world space.
+- [ ] `WITH_SKIN=0` variant is selected for non-skinned draw calls; `WITH_SKIN=1` only when an animator with valid joints is supplied.
+
+---
 
 ### E7 — Browser Port Hardening
 

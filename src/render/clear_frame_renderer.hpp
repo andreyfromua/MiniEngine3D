@@ -21,7 +21,7 @@ public:
         int viewport_height,
         Logger& logger
     );
-    void render(double elapsed_seconds, const Mat4& view_proj) noexcept;
+    void render(double elapsed_seconds, const Mat4& view_proj, bool show_fallback_triangle) noexcept;
     void resize(int w, int h) noexcept { viewport_width_ = w; viewport_height_ = h; }
     void shutdown() noexcept;
     [[nodiscard]] unsigned int live_resource_count() const noexcept;
@@ -33,6 +33,8 @@ private:
     unsigned int grid_vertex_array_{0};
     unsigned int grid_vertex_buffer_{0};
     int grid_vertex_count_{0};
+    unsigned int axis_vertex_array_{0};
+    unsigned int axis_vertex_buffer_{0};
     int color_uniform_{-1};
     int mvp_uniform_{-1};
     int viewport_width_{1};

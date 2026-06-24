@@ -105,6 +105,7 @@ struct Engine::Impl final {
             application_started = false;
         }
 
+        render_system.shutdown_gl();
         renderer.shutdown();
         if (renderer.live_resource_count() == 0) {
             log(LogLevel::info, "resource", "E1_RESOURCE_CLEAN: no live renderer GL objects");
@@ -200,6 +201,7 @@ struct Engine::Impl final {
                     application->on_fixed_update(
                         {group.id, group.tick_index, step}
                     );
+                    anim_system.update(static_cast<float>(step));
                     ++group.tick_index;
                     ++total_steps;
                     group.accumulator_seconds -= step;
@@ -208,6 +210,7 @@ struct Engine::Impl final {
                 // Advance exactly one tick then revert to Paused
                 input_system.produce_snapshot(group.tick_index);
                 application->on_fixed_update({group.id, group.tick_index, step});
+                anim_system.update(static_cast<float>(step));
                 ++group.tick_index;
                 ++total_steps;
                 group.state = UpdateGroupState::Paused;
@@ -219,7 +222,6 @@ struct Engine::Impl final {
         file_service.drain_completions();
         storage_service.drain_completions();
         asset_system.update(render_system);
-        anim_system.update(static_cast<float>(config.fixed_step_seconds));
         const float dt = static_cast<float>(config.fixed_step_seconds);
         curve_system.update_fixed(dt, scene_system);
         particle_system.update_fixed(dt);
@@ -235,10 +237,12 @@ struct Engine::Impl final {
             interpolation = step > 0.0 ? dg->accumulator_seconds / step : 0.0;
         }
         const double elapsed = now - start_seconds;
+        anim_system.update_presentation(static_cast<float>(interpolation));
         application->on_frame({frame_index, elapsed, interpolation});
 
         // 6. Render, overlay (ImGui), and present
-        renderer.render(elapsed, render_system.last_view_proj());
+        renderer.render(elapsed, render_system.last_view_proj(), false);
+        render_system.draw_pending(render_system.last_view_proj());
         application->on_imgui();
         platform.present();
         ++frame_index;
@@ -420,6 +424,10 @@ Status Engine::initialize(Application& application, EngineConfig config) {
         impl_->fail_cleanup();
         return status;
     }
+
+    // The GL context is now current; let RenderSystem upload GPU resources for
+    // any meshes created from this point on.
+    impl_->render_system.notify_gl_context_ready();
 
     // Detect the immutable capability report and verify the RAII wrappers
     // release cleanly, then apply the initial quality preset (§§8.3, 18.1).

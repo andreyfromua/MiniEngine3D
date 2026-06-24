@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <mgl3d/export.hpp>
@@ -498,6 +499,7 @@ struct RenderSubmission {
     bool visible{true};
     float depth{0.0f};  // computed during view build
     PerObjectOverride overrides{};
+    std::vector<Mat4> joint_palette;  // non-empty → skinned mesh
 };
 
 struct RenderCounters {
@@ -535,7 +537,7 @@ struct CapabilityReport {
     int gl_minor{0};
     int max_texture_size{2048};
     int max_offscreen_views{2};
-    int max_linked_programs{48};
+    int max_linked_programs{256};
     int max_joints{128};
     int max_joint_influences{4};
     int max_local_lights{4};
@@ -682,6 +684,20 @@ public:
     void reset_counters() noexcept;
     [[nodiscard]] Mat4 last_view_proj() const noexcept;
 
+    // -- GPU dispatch -----------------------------------------
+    // Called once after the OpenGL context is established so the render system
+    // can upload mesh GPU resources and compile its internal draw shader.
+    void notify_gl_context_ready() noexcept;
+    // Returns true when build_view() produced at least one drawable mesh submission
+    // this frame (i.e. a model is loaded and visible).
+    [[nodiscard]] bool has_pending_draws() const noexcept;
+    // Draw all visible mesh submissions accumulated by the last build_view()
+    // call.  Must be called while the GL context is current.
+    void draw_pending(const Mat4& view_proj) noexcept;
+    // Delete all GPU resources (VAOs, VBOs, IBOs, internal shader).  Call
+    // before the GL context is destroyed.
+    void shutdown_gl() noexcept;
+
     // -- Diagnostics -----------------------------------------
     [[nodiscard]] const std::vector<ShaderDiagnostic>& last_diagnostics() const noexcept;
 
@@ -726,6 +742,16 @@ public:
     // -- Particle batch submission (E5f) ---------------------
     void submit_particle_batch(const ParticleBatchDesc& batch) noexcept;
     void clear_particle_submissions() noexcept;
+
+    // -- Render mode (E6) ------------------------------------
+    // 0 = wireframe, 1 = solid (Lambert), 2 = textured (unlit base color),
+    // 3 = full PBR.  Applied during the next draw_pending() call.
+    void set_render_mode(int mode) noexcept;
+    [[nodiscard]] int get_render_mode() const noexcept;
+
+    // -- Package lookup (E6) ---------------------------------
+    // Returns an invalid handle if no package with the given name exists.
+    [[nodiscard]] ShaderPackageHandle find_package_by_name(std::string_view name) const noexcept;
 
     struct Impl;
 

@@ -1,11 +1,23 @@
 #include <mgl3d/render.hpp>
 
 #include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "render/builtin_shaders.hpp"
 #include "render/shader_preprocessor.hpp"
+
+#if defined(MGL3D_PLATFORM_WEB)
+#include <GLES3/gl3.h>
+#elif defined(MGL3D_APPLE_SYSTEM_OPENGL)
+#include <OpenGL/gl3.h>
+#else
+#include <glad/gl.h>
+#endif
 
 namespace mgl3d {
 namespace {
@@ -88,6 +100,7 @@ struct PackageRecord {
     ShaderPackageDecl decl;
     int variant_count{1};
     int program_base{0};
+    std::vector<unsigned int> gl_programs;  // one per variant key, 0 = not compiled
 };
 
 struct MaterialRecord {
@@ -107,10 +120,25 @@ struct InstanceRecord {
 
 struct MeshRecord {
     MeshInfo info{};
+    // GPU resources — zero when not yet uploaded or when running headless.
+    unsigned int vao{0};
+    unsigned int vbo{0};
+    unsigned int ibo{0};
+};
+
+// One draw call to be dispatched by draw_pending().
+struct PendingDraw {
+    unsigned int           vao{0};
+    std::uint32_t          count{0};          // indices or vertices
+    MeshIndexType          index_type{MeshIndexType::None};
+    Mat4                   transform{Mat4::identity()};
+    MaterialInstanceHandle material_instance{};
+    std::vector<Mat4>      joint_palette;     // non-empty → skinned
 };
 
 struct TextureRecord {
     std::uint64_t bytes{0};
+    unsigned int  gl_id{0};  // 0 = not uploaded
 };
 
 struct TargetRecord {
@@ -191,6 +219,27 @@ struct RenderSystem::Impl {
     // E5f: per-frame particle batch submission buffer
     std::vector<ParticleBatchDesc> particle_batches_buf;
 
+    // Particle instanced rendering GL resources (created lazily)
+    GLuint particle_quad_vao{0};
+    GLuint particle_quad_vbo{0};
+    GLuint particle_inst_vbo{0};
+    GLuint particle_white_tex{0};
+    // Cached separate matrices for particle billboard uniforms
+    Mat4 last_view_matrix{Mat4::identity()};
+    Mat4 last_proj_matrix{Mat4::identity()};
+
+    // GPU draw dispatch (populated by build_view, consumed by draw_pending).
+    bool gl_ready_{false};
+    unsigned int geo_program_{0};
+    int          geo_mvp_uniform_{-1};
+    std::vector<PendingDraw> pending_draws;
+    Vec3 camera_pos{};          // extracted from view matrix in build_view
+    int  render_mode_{3};       // 0=wire 1=solid 2=textured 3=fullPBR
+
+    void init_geo_shader() noexcept;
+    void delete_mesh_gl(MeshRecord& mr) noexcept;
+    void gl_compile_package(PackageRecord& pkg) noexcept;
+
     template <typename Tag>
     static void ensure_slot(std::vector<Tag>& v, std::uint32_t index) {
         if (index >= v.size()) { v.resize(index + 1); }
@@ -234,6 +283,219 @@ struct RenderSystem::Impl {
         return false;
     }
 };
+
+// ============================================================
+// GL helpers (geometry pass shader + mesh GPU management)
+// ============================================================
+
+namespace {
+
+// Maps a variant dimension name ("WITH_BASE_COLOR_TEX") to the texture slot
+// uniform name ("u_base_color_tex").  Returns empty if the name lacks the prefix.
+std::string dim_to_slot_name(const std::string& dim_name) {
+    constexpr std::string_view prefix = "WITH_";
+    if (dim_name.size() <= prefix.size()
+        || dim_name.compare(0, prefix.size(), prefix) != 0) {
+        return {};
+    }
+    std::string rest = dim_name.substr(prefix.size());
+    for (char& c : rest) { c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
+    return "u_" + rest;
+}
+
+// Upload a CPU texture to GL.  Returns 0 on failure or empty pixels.
+unsigned int gl_upload_texture(const TextureDesc& desc) noexcept {
+    if (desc.pixels.empty()) { return 0; }
+    GLenum internal_format, base_format;
+    switch (desc.format) {
+        case TextureFormat::RGBA8:
+            internal_format = desc.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
+            base_format = GL_RGBA;
+            break;
+        case TextureFormat::RGBA8_SRGB:
+            internal_format = GL_SRGB8_ALPHA8;
+            base_format = GL_RGBA;
+            break;
+        case TextureFormat::R8:
+            internal_format = GL_R8;
+            base_format = GL_RED;
+            break;
+        case TextureFormat::RG8:
+            internal_format = GL_RG8;
+            base_format = GL_RG;
+            break;
+        default:
+            return 0;  // HDR / depth formats not supported via CPU upload path
+    }
+    unsigned int tex = 0;
+    glGenTextures(1, &tex);
+    if (tex == 0) { return 0; }
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(internal_format),
+        desc.width, desc.height, 0, base_format, GL_UNSIGNED_BYTE, desc.pixels.data());
+    if (desc.generate_mips) {
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    } else {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return tex;
+}
+
+// Returns the number of float components for a given vertex semantic.
+int semantic_components(VertexSemantic s) noexcept {
+    switch (s) {
+        case VertexSemantic::Position:         return 3;
+        case VertexSemantic::Normal:           return 3;
+        case VertexSemantic::Tangent:          return 4;
+        case VertexSemantic::TexCoord0:        return 2;
+        case VertexSemantic::Color0:           return 4;
+        case VertexSemantic::Joints0:          return 4;
+        case VertexSemantic::Weights0:         return 4;
+        case VertexSemantic::InstanceTransform:return 16;
+        case VertexSemantic::InstanceTint:     return 4;
+        case VertexSemantic::InstanceParam:    return 4;
+    }
+    return 0;
+}
+
+unsigned int compile_gl_shader(GLenum type, const char* src) noexcept {
+    unsigned int sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    int ok = GL_FALSE;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        char log[1024];
+        glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+        fprintf(stderr, "[mgl3d] shader compile error:\n%s\n", log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+}  // namespace
+
+#if defined(MGL3D_PLATFORM_WEB)
+static constexpr const char* k_geo_vert = R"(#version 300 es
+layout(location=0) in vec3 aPosition;
+layout(location=1) in vec3 aNormal;
+uniform mat4 uMVP;
+out vec3 vNormal;
+void main() { gl_Position = uMVP * vec4(aPosition, 1.0); vNormal = aNormal; }
+)";
+static constexpr const char* k_geo_frag = R"(#version 300 es
+precision mediump float;
+in vec3 vNormal;
+out vec4 fragColor;
+void main() {
+    vec3 N = normalize(vNormal);
+    float d = max(dot(N, normalize(vec3(0.6, 1.0, 0.5))), 0.0);
+    fragColor = vec4(vec3(0.55 + 0.4 * d), 1.0);
+}
+)";
+#else
+static constexpr const char* k_geo_vert = R"(#version 330 core
+layout(location=0) in vec3 aPosition;
+layout(location=1) in vec3 aNormal;
+uniform mat4 uMVP;
+out vec3 vNormal;
+void main() { gl_Position = uMVP * vec4(aPosition, 1.0); vNormal = aNormal; }
+)";
+static constexpr const char* k_geo_frag = R"(#version 330 core
+in vec3 vNormal;
+out vec4 fragColor;
+void main() {
+    vec3 N = normalize(vNormal);
+    float d = max(dot(N, normalize(vec3(0.6, 1.0, 0.5))), 0.0);
+    fragColor = vec4(vec3(0.55 + 0.4 * d), 1.0);
+}
+)";
+#endif
+
+void RenderSystem::Impl::init_geo_shader() noexcept {
+    unsigned int vert = compile_gl_shader(GL_VERTEX_SHADER,   k_geo_vert);
+    unsigned int frag = compile_gl_shader(GL_FRAGMENT_SHADER, k_geo_frag);
+    if (vert == 0 || frag == 0) {
+        if (vert) glDeleteShader(vert);
+        if (frag) glDeleteShader(frag);
+        return;
+    }
+    unsigned int prog = glCreateProgram();
+    glAttachShader(prog, vert);
+    glAttachShader(prog, frag);
+    glLinkProgram(prog);
+    glDeleteShader(vert);
+    glDeleteShader(frag);
+    int ok = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        char log[1024];
+        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        fprintf(stderr, "[mgl3d] geo program link error:\n%s\n", log);
+        glDeleteProgram(prog);
+        return;
+    }
+    geo_program_     = prog;
+    geo_mvp_uniform_ = glGetUniformLocation(prog, "uMVP");
+}
+
+void RenderSystem::Impl::delete_mesh_gl(MeshRecord& mr) noexcept {
+    if (mr.ibo) { glDeleteBuffers(1, &mr.ibo); mr.ibo = 0; }
+    if (mr.vbo) { glDeleteBuffers(1, &mr.vbo); mr.vbo = 0; }
+    if (mr.vao) { glDeleteVertexArrays(1, &mr.vao); mr.vao = 0; }
+}
+
+void RenderSystem::Impl::gl_compile_package(PackageRecord& pkg) noexcept {
+    pkg.gl_programs.assign(static_cast<std::size_t>(pkg.variant_count), 0u);
+    const std::string vert_name = pkg.decl.name + ".vert";
+    const std::string frag_name = pkg.decl.name + ".frag";
+    if (!preprocessor.has_source(vert_name) || !preprocessor.has_source(frag_name)) {
+        return;  // custom package without registered named sources
+    }
+    for (int key = 0; key < pkg.variant_count; ++key) {
+        // Build define list from variant key
+        std::vector<std::pair<std::string, std::string>> defines;
+        defines.reserve(pkg.decl.variant_dimensions.size());
+        int radix = 1;
+        for (const auto& dim : pkg.decl.variant_dimensions) {
+            const int n       = static_cast<int>(dim.options.size());
+            const int opt_idx = (key / radix) % n;
+            // Only define when option is non-zero; #ifdef guards check presence, not value.
+            const std::string& opt_val = dim.options[static_cast<std::size_t>(opt_idx)];
+            if (opt_val != "0") { defines.emplace_back(dim.name, opt_val); }
+            radix *= n;
+        }
+        // Preprocess
+        auto vr = preprocessor.process(vert_name, ShaderStage::Vertex,   defines, false);
+        auto fr = preprocessor.process(frag_name, ShaderStage::Fragment, defines, false);
+        if (!vr.ok || !fr.ok) { continue; }
+        // Compile stages
+        unsigned int vert = compile_gl_shader(GL_VERTEX_SHADER,   vr.source.c_str());
+        unsigned int frag = compile_gl_shader(GL_FRAGMENT_SHADER, fr.source.c_str());
+        if (vert == 0 || frag == 0) {
+            if (vert) { glDeleteShader(vert); }
+            if (frag) { glDeleteShader(frag); }
+            continue;
+        }
+        // Link
+        unsigned int prog = glCreateProgram();
+        glAttachShader(prog, vert);
+        glAttachShader(prog, frag);
+        glLinkProgram(prog);
+        glDeleteShader(vert);
+        glDeleteShader(frag);
+        int ok = GL_FALSE;
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (ok != GL_TRUE) { glDeleteProgram(prog); continue; }
+        pkg.gl_programs[static_cast<std::size_t>(key)] = prog;
+    }
+}
 
 // ============================================================
 // Construction / movement
@@ -686,7 +948,62 @@ Status RenderSystem::create_mesh(const MeshDesc& desc, MeshHandle& out_handle, M
 
     out_handle = impl_->mesh_pool.acquire();
     Impl::ensure_slot(impl_->meshes, out_handle.index);
-    impl_->meshes[out_handle.index] = MeshRecord{info};
+    MeshRecord record;
+    record.info = info;
+
+    // Upload GPU resources when a GL context is available.
+    if (impl_->gl_ready_ && !desc.vertex_data.empty()) {
+        glGenVertexArrays(1, &record.vao);
+        glBindVertexArray(record.vao);
+
+        glGenBuffers(1, &record.vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, record.vbo);
+        glBufferData(GL_ARRAY_BUFFER,
+            static_cast<GLsizeiptr>(desc.vertex_data.size() * sizeof(float)),
+            desc.vertex_data.data(), GL_STATIC_DRAW);
+
+        // Set up interleaved vertex attributes using the declared layout.
+        const GLsizei stride_bytes =
+            static_cast<GLsizei>(desc.layout.stride_floats * sizeof(float));
+        std::uint32_t byte_offset = 0;
+        for (const auto& attr : desc.layout.attributes) {
+            const int comps = semantic_components(attr.semantic);
+            if (comps > 0) {
+                const auto loc = static_cast<GLuint>(attr.location);
+                glEnableVertexAttribArray(loc);
+                glVertexAttribPointer(loc, comps, GL_FLOAT, GL_FALSE,
+                    stride_bytes,
+                    reinterpret_cast<const void*>(
+                        static_cast<std::uintptr_t>(byte_offset)));
+            }
+            byte_offset += static_cast<std::uint32_t>(
+                std::max(comps, 0)) * static_cast<std::uint32_t>(sizeof(float));
+        }
+
+        // Upload index buffer.
+        if (!desc.indices.empty()) {
+            glGenBuffers(1, &record.ibo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, record.ibo);
+            if (info.index_type == MeshIndexType::U16) {
+                std::vector<std::uint16_t> idx16(desc.indices.size());
+                for (std::size_t i = 0; i < desc.indices.size(); ++i) {
+                    idx16[i] = static_cast<std::uint16_t>(desc.indices[i]);
+                }
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                    static_cast<GLsizeiptr>(idx16.size() * sizeof(std::uint16_t)),
+                    idx16.data(), GL_STATIC_DRAW);
+            } else {
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                    static_cast<GLsizeiptr>(desc.indices.size() * sizeof(std::uint32_t)),
+                    desc.indices.data(), GL_STATIC_DRAW);
+            }
+        }
+
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+
+    impl_->meshes[out_handle.index] = record;
     out_info = info;
     return Status::success();
 }
@@ -709,7 +1026,12 @@ Status RenderSystem::create_texture(const TextureDesc& desc, TextureHandle& out_
 
     out_handle = impl_->texture_pool.acquire();
     Impl::ensure_slot(impl_->textures, out_handle.index);
-    impl_->textures[out_handle.index] = TextureRecord{bytes};
+    TextureRecord tr;
+    tr.bytes = bytes;
+    if (impl_->gl_ready_ && !desc.pixels.empty()) {
+        tr.gl_id = gl_upload_texture(desc);
+    }
+    impl_->textures[out_handle.index] = tr;
     impl_->texture_bytes += bytes;
     return Status::success();
 }
@@ -887,7 +1209,22 @@ std::vector<std::uint32_t> RenderSystem::build_view(
     ++impl_->counters.views;
 
     const Mat4 view_proj = view.projection * view.view;
-    impl_->last_view_proj = view_proj;
+    impl_->last_view_proj   = view_proj;
+    impl_->last_view_matrix = view.view;
+    impl_->last_proj_matrix = view.projection;
+
+    // Extract camera world position from the view matrix (inverse of rotation * translation).
+    // For column-major V: cam_pos.i = -sum_j( V.columns[j][i] * V.columns[3][j] )
+    {
+        const Mat4& V = view.view;
+        const float tx = V.columns[3].x, ty = V.columns[3].y, tz = V.columns[3].z;
+        impl_->camera_pos = Vec3{
+            -(V.columns[0].x * tx + V.columns[1].x * ty + V.columns[2].x * tz),
+            -(V.columns[0].y * tx + V.columns[1].y * ty + V.columns[2].y * tz),
+            -(V.columns[0].z * tx + V.columns[1].z * ty + V.columns[2].z * tz),
+        };
+    }
+
     const Frustum frustum = frustum_from_view_proj(view_proj);
 
     struct Item {
@@ -1018,6 +1355,25 @@ std::vector<std::uint32_t> RenderSystem::build_view(
         }
     }
 
+    // Populate pending_draws for GL dispatch in draw_pending().
+    impl_->pending_draws.clear();
+    if (impl_->gl_ready_) {
+        for (const Item& it : items) {
+            const MeshRecord* mr = impl_->mesh(
+                MeshHandle{it.mesh, impl_->mesh_pool.current_generation(it.mesh)});
+            if (mr == nullptr || mr->vao == 0) { continue; }
+            PendingDraw pd;
+            pd.vao               = mr->vao;
+            pd.count             = mr->info.index_count > 0
+                                 ? mr->info.index_count : mr->info.vertex_count;
+            pd.index_type        = mr->info.index_type;
+            pd.transform         = submissions[it.index].transform;
+            pd.material_instance = submissions[it.index].material;
+            pd.joint_palette     = submissions[it.index].joint_palette;
+            impl_->pending_draws.push_back(std::move(pd));
+        }
+    }
+
     return order;
 }
 
@@ -1117,13 +1473,39 @@ Status RenderSystem::register_built_in_shaders() {
             {VertexSemantic::Normal,   1},
             {VertexSemantic::Tangent,  2},
             {VertexSemantic::TexCoord0,3},
+            {VertexSemantic::Joints0,  5},
+            {VertexSemantic::Weights0, 6},
         };
-        d.pipeline.alpha_mode  = AlphaMode::Opaque;
+        d.pipeline.alpha_mode = AlphaMode::Opaque;
+        // Variant dimensions: names must match #ifdef guards in the shader.
         d.variant_dimensions = {
-            {"BASE_COLOR_TEX",        {"0", "1"}},
-            {"NORMAL_TEX",            {"0", "1"}},
-            {"METALLIC_ROUGHNESS_TEX",{"0", "1"}},
-            {"SHADOW",                {"0", "1"}},
+            {"WITH_BASE_COLOR_TEX",        {"0", "1"}},
+            {"WITH_NORMAL_TEX",            {"0", "1"}},
+            {"WITH_METALLIC_ROUGHNESS_TEX",{"0", "1"}},
+            {"WITH_SHADOW",                {"0", "1"}},
+            {"WITH_OCCLUSION_TEX",         {"0", "1"}},
+            {"WITH_EMISSIVE_TEX",          {"0", "1"}},
+            {"WITH_SKIN",                  {"0", "1"}},
+        };
+        // Texture slots: name matches sampler uniform, unit matches layout.
+        d.texture_slots = {
+            {"u_base_color_tex",         0, true,  false},
+            {"u_metallic_roughness_tex", 1, false, false},
+            {"u_normal_tex",             2, false, false},
+            {"u_occlusion_tex",          3, false, false},
+            {"u_emissive_tex",           4, true,  false},
+        };
+        // Material parameters with glTF defaults.
+        d.parameters = {
+            {"u_base_color_factor",  ShaderParamType::Color,  1, false, ShaderParamValue::make_color(Color::white())},
+            {"u_metallic_factor",    ShaderParamType::Scalar, 1, false, ShaderParamValue::make_scalar(1.0f)},
+            {"u_roughness_factor",   ShaderParamType::Scalar, 1, false, ShaderParamValue::make_scalar(1.0f)},
+            {"u_emissive_factor",    ShaderParamType::Vec3,   1, false, ShaderParamValue::make_vec3(Vec3{0.0f, 0.0f, 0.0f})},
+            {"u_emissive_strength",  ShaderParamType::Scalar, 1, false, ShaderParamValue::make_scalar(1.0f)},
+            {"u_normal_scale",       ShaderParamType::Scalar, 1, false, ShaderParamValue::make_scalar(1.0f)},
+            {"u_occlusion_strength", ShaderParamType::Scalar, 1, false, ShaderParamValue::make_scalar(1.0f)},
+            {"u_alpha_cutoff",       ShaderParamType::Scalar, 1, false, ShaderParamValue::make_scalar(0.5f)},
+            {"u_alpha_mode",         ShaderParamType::Int,    1, false, ShaderParamValue::make_int(0)},
         };
         Status s = reg(d);
         if (!s.is_ok()) { return s; }
@@ -1141,7 +1523,19 @@ Status RenderSystem::register_built_in_shaders() {
         };
         d.pipeline.unlit = true;
         d.variant_dimensions = {
-            {"BASE_COLOR_TEX", {"0", "1"}},
+            {"WITH_BASE_COLOR_TEX", {"0", "1"}},
+            {"WITH_EMISSIVE_TEX",   {"0", "1"}},
+        };
+        d.texture_slots = {
+            {"u_base_color_tex", 0, true,  false},
+            {"u_emissive_tex",   4, true,  false},
+        };
+        d.parameters = {
+            {"u_base_color_factor", ShaderParamType::Color,  1, false, ShaderParamValue::make_color(Color::white())},
+            {"u_emissive_factor",   ShaderParamType::Vec3,   1, false, ShaderParamValue::make_vec3(Vec3{0.0f, 0.0f, 0.0f})},
+            {"u_emissive_strength", ShaderParamType::Scalar, 1, false, ShaderParamValue::make_scalar(1.0f)},
+            {"u_alpha_cutoff",      ShaderParamType::Scalar, 1, false, ShaderParamValue::make_scalar(0.5f)},
+            {"u_alpha_mode",        ShaderParamType::Int,    1, false, ShaderParamValue::make_int(0)},
         };
         Status s = reg(d);
         if (!s.is_ok()) { return s; }
@@ -1207,11 +1601,11 @@ Status RenderSystem::compile_programs() {
     impl_->diagnostics.clear();
 
     for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(impl_->packages.size()); ++i) {
-        const PackageRecord& rec = impl_->packages[i];
+        PackageRecord& rec = impl_->packages[i];
         if (rec.decl.name.empty()) { continue; }  // skip uninitialised slots
         ProgramCompileResult result;
 
-        // Preprocess vertex stage
+        // Preprocess vertex stage (validation pass — always runs)
         const std::string vert_name = rec.decl.name + ".vert";
         if (impl_->preprocessor.has_source(vert_name)) {
             auto pr = impl_->preprocessor.process(vert_name, ShaderStage::Vertex, {}, false);
@@ -1237,6 +1631,11 @@ Status RenderSystem::compile_programs() {
                 }
                 all_ok = false;
             }
+        }
+
+        // Compile all variant GL programs when a context is available.
+        if (impl_->gl_ready_ && result.succeeded) {
+            impl_->gl_compile_package(rec);
         }
 
         impl_->compile_results[i] = result;
@@ -1340,6 +1739,430 @@ void RenderSystem::clear_particle_submissions() noexcept {
     impl_->particle_batches_buf.clear();
     impl_->counters.particle_batches   = 0;
     impl_->counters.particle_instances = 0;
+}
+
+// ============================================================
+// GPU dispatch
+// ============================================================
+
+ShaderPackageHandle RenderSystem::find_package_by_name(std::string_view name) const noexcept {
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(impl_->packages.size()); ++i) {
+        const ShaderPackageHandle h{i, impl_->package_pool.current_generation(i)};
+        if (!impl_->package_pool.is_valid(h)) { continue; }
+        if (impl_->packages[i].decl.name == name) { return h; }
+    }
+    return {};
+}
+
+void RenderSystem::set_render_mode(int mode) noexcept {
+    impl_->render_mode_ = mode;
+}
+int RenderSystem::get_render_mode() const noexcept {
+    return impl_->render_mode_;
+}
+
+void RenderSystem::notify_gl_context_ready() noexcept {
+    impl_->gl_ready_ = true;
+}
+
+bool RenderSystem::has_pending_draws() const noexcept {
+    return !impl_->pending_draws.empty();
+}
+
+void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
+    if (!impl_->gl_ready_) { return; }
+    if (impl_->pending_draws.empty() && impl_->particle_batches_buf.empty()) { return; }
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+
+    const int render_mode = impl_->render_mode_;
+    if (render_mode == 0) { glPolygonMode(GL_FRONT_AND_BACK, GL_LINE); }
+
+    unsigned int active_prog = 0;
+    const auto bind_prog = [&](unsigned int prog) {
+        if (prog != active_prog) { glUseProgram(prog); active_prog = prog; }
+    };
+
+    for (const PendingDraw& pd : impl_->pending_draws) {
+        const Mat4 mvp = view_proj * pd.transform;
+        unsigned int program = 0;
+
+        const InstanceRecord* inst = nullptr;
+        const MaterialRecord* mat  = nullptr;
+        const PackageRecord*  pkg  = nullptr;
+
+        // Resolve material/package for this draw.
+        inst = impl_->instance(pd.material_instance);
+        if (inst) {
+            mat = impl_->material(inst->base);
+            if (mat) { pkg = impl_->package(mat->package); }
+        }
+        if (pkg && !pkg->gl_programs.empty()) {
+            // Compute variant key.
+            // Wireframe/solid: skin-only key (no textures — avoids bind-pose/animated-pose mismatch).
+            // Textured/PBR:   full key including texture availability.
+            int key = 0, radix = 1;
+            for (const auto& dim : pkg->decl.variant_dimensions) {
+                int opt_idx = 0;
+                if (dim.name == "WITH_SKIN") {
+                    opt_idx = pd.joint_palette.empty() ? 0 : 1;
+                } else if (render_mode >= 2) {
+                    const std::string slot = dim_to_slot_name(dim.name);
+                    if (!slot.empty()) {
+                        TextureHandle th;
+                        if (inst) {
+                            const auto it = inst->textures.find(slot);
+                            if (it != inst->textures.end()) { th = it->second; }
+                        }
+                        if (!th.is_valid() && mat) {
+                            const auto it = mat->textures.find(slot);
+                            if (it != mat->textures.end()) { th = it->second; }
+                        }
+                        if (th.is_valid() && impl_->texture_pool.is_valid(th)
+                                && impl_->textures[th.index].gl_id != 0) {
+                            opt_idx = 1;
+                        }
+                    }
+                }
+                key += opt_idx * radix;
+                radix *= static_cast<int>(dim.options.size());
+            }
+            if (key < static_cast<int>(pkg->gl_programs.size())) {
+                program = pkg->gl_programs[static_cast<std::size_t>(key)];
+            }
+        }
+
+        if (program == 0) {
+            // Last-resort fallback: simple geo shader (no material system needed).
+            if (render_mode < 2) {
+                fprintf(stderr, "[mgl3d] wireframe/solid fallback to geo: pkg=%p gl[0]=%u\n",
+                    (void*)pkg,
+                    (pkg && !pkg->gl_programs.empty()) ? pkg->gl_programs[0] : 0u);
+            }
+            if (impl_->geo_program_ == 0) { impl_->init_geo_shader(); }
+            if (impl_->geo_program_ == 0) { continue; }
+            bind_prog(impl_->geo_program_);
+            glUniformMatrix4fv(impl_->geo_mvp_uniform_, 1, GL_FALSE,
+                reinterpret_cast<const float*>(&mvp));
+        } else {
+            bind_prog(program);
+
+            // ---- Engine-managed uniforms ----
+            int loc;
+            loc = glGetUniformLocation(program, "u_mvp");
+            if (loc >= 0) { glUniformMatrix4fv(loc, 1, GL_FALSE, reinterpret_cast<const float*>(&mvp)); }
+
+            loc = glGetUniformLocation(program, "u_model");
+            if (loc >= 0) { glUniformMatrix4fv(loc, 1, GL_FALSE, reinterpret_cast<const float*>(&pd.transform)); }
+
+            // Upper-left 3×3 as normal matrix (sufficient for uniform-scale transforms).
+            const float nm[9] = {
+                pd.transform.columns[0].x, pd.transform.columns[0].y, pd.transform.columns[0].z,
+                pd.transform.columns[1].x, pd.transform.columns[1].y, pd.transform.columns[1].z,
+                pd.transform.columns[2].x, pd.transform.columns[2].y, pd.transform.columns[2].z,
+            };
+            loc = glGetUniformLocation(program, "u_normal_mat");
+            if (loc >= 0) { glUniformMatrix3fv(loc, 1, GL_FALSE, nm); }
+
+            const Vec3& cp = impl_->camera_pos;
+            loc = glGetUniformLocation(program, "u_camera_pos");
+            if (loc >= 0) { glUniform3f(loc, cp.x, cp.y, cp.z); }
+
+            if (render_mode < 2) {
+                // Wireframe / Solid: force flat grey non-textured appearance.
+                // Variant key 0 has no texture or skin code paths active.
+                static constexpr float k_light_dir[3] = {0.4767f, 0.7947f, 0.3974f}; // normalized(0.6,1,0.5)
+                loc = glGetUniformLocation(program, "u_light_dir");
+                if (loc >= 0) { glUniform3f(loc, k_light_dir[0], k_light_dir[1], k_light_dir[2]); }
+                loc = glGetUniformLocation(program, "u_light_color");
+                if (loc >= 0) { glUniform3f(loc, 1.0f, 1.0f, 1.0f); }
+                // Wireframe: no directional light (flat colour easier to read).
+                // Solid: gentle directional light for Lambertian depth cues.
+                loc = glGetUniformLocation(program, "u_light_intensity");
+                if (loc >= 0) { glUniform1f(loc, render_mode == 0 ? 0.0f : 0.9f); }
+                loc = glGetUniformLocation(program, "u_ambient_color");
+                if (loc >= 0) { glUniform3f(loc, 1.0f, 1.0f, 1.0f); }
+                loc = glGetUniformLocation(program, "u_ambient_intensity");
+                if (loc >= 0) { glUniform1f(loc, render_mode == 0 ? 1.0f : 0.3f); }
+                // Grey matte material — override any loaded material params.
+                loc = glGetUniformLocation(program, "u_base_color_factor");
+                if (loc >= 0) { glUniform4f(loc, 0.72f, 0.72f, 0.72f, 1.0f); }
+                loc = glGetUniformLocation(program, "u_metallic_factor");
+                if (loc >= 0) { glUniform1f(loc, 0.0f); }
+                loc = glGetUniformLocation(program, "u_roughness_factor");
+                if (loc >= 0) { glUniform1f(loc, 1.0f); }
+                loc = glGetUniformLocation(program, "u_emissive_factor");
+                if (loc >= 0) { glUniform3f(loc, 0.0f, 0.0f, 0.0f); }
+                loc = glGetUniformLocation(program, "u_occlusion_strength");
+                if (loc >= 0) { glUniform1f(loc, 0.0f); }
+                // No textures; upload joint matrices so skin variant deforms correctly.
+                if (!pd.joint_palette.empty()) {
+                    const int jloc = glGetUniformLocation(program, "u_joint_matrices");
+                    if (jloc >= 0) {
+                        glUniformMatrix4fv(jloc,
+                            static_cast<GLsizei>(pd.joint_palette.size()),
+                            GL_FALSE,
+                            reinterpret_cast<const float*>(pd.joint_palette.data()));
+                    }
+                }
+            } else {
+                // Lighting — suppressed for "textured" mode (render_mode == 2).
+                const DirectionalLight& dl = impl_->directional_light;
+                loc = glGetUniformLocation(program, "u_light_dir");
+                if (loc >= 0) { glUniform3f(loc, dl.direction.x, dl.direction.y, dl.direction.z); }
+                loc = glGetUniformLocation(program, "u_light_color");
+                if (loc >= 0) { glUniform3f(loc, dl.color.r, dl.color.g, dl.color.b); }
+                loc = glGetUniformLocation(program, "u_light_intensity");
+                if (loc >= 0) { glUniform1f(loc, render_mode == 2 ? 0.0f : dl.intensity); }
+
+                const AmbientLight& al = impl_->ambient_light;
+                if (render_mode == 2) {
+                    // Textured: show base colors unlit with full white ambient.
+                    loc = glGetUniformLocation(program, "u_ambient_color");
+                    if (loc >= 0) { glUniform3f(loc, 1.0f, 1.0f, 1.0f); }
+                    loc = glGetUniformLocation(program, "u_ambient_intensity");
+                    if (loc >= 0) { glUniform1f(loc, 1.0f); }
+                } else {
+                    loc = glGetUniformLocation(program, "u_ambient_color");
+                    if (loc >= 0) { glUniform3f(loc, al.color.r, al.color.g, al.color.b); }
+                    loc = glGetUniformLocation(program, "u_ambient_intensity");
+                    if (loc >= 0) { glUniform1f(loc, al.intensity); }
+                }
+
+                // ---- Material parameter uniforms ----
+                if (mat) {
+                    const auto upload_param = [&](const std::string& name, const ShaderParamValue& v) {
+                        const int l = glGetUniformLocation(program, name.c_str());
+                        if (l < 0) { return; }
+                        switch (v.type) {
+                            case ShaderParamType::Scalar: glUniform1f(l, v.scalar); break;
+                            case ShaderParamType::Int:    glUniform1i(l, v.integer); break;
+                            case ShaderParamType::Bool:   glUniform1i(l, v.boolean ? 1 : 0); break;
+                            case ShaderParamType::Vec2:   glUniform2f(l, v.vector.x, v.vector.y); break;
+                            case ShaderParamType::Vec3:   glUniform3f(l, v.vector.x, v.vector.y, v.vector.z); break;
+                            case ShaderParamType::Vec4:   glUniform4f(l, v.vector.x, v.vector.y, v.vector.z, v.vector.w); break;
+                            case ShaderParamType::Color:  glUniform4f(l, v.color.r, v.color.g, v.color.b, v.color.a); break;
+                            default: break;
+                        }
+                    };
+                    for (const auto& [name, val] : mat->parameters) { upload_param(name, val); }
+                    if (inst) {
+                        for (const auto& [name, val] : inst->overrides) { upload_param(name, val); }
+                    }
+                }
+
+                // ---- Texture bindings ----
+                if (pkg) {
+                    for (const TextureSlotDecl& slot_decl : pkg->decl.texture_slots) {
+                        TextureHandle th;
+                        if (inst) {
+                            const auto it = inst->textures.find(slot_decl.name);
+                            if (it != inst->textures.end()) { th = it->second; }
+                        }
+                        if (!th.is_valid() && mat) {
+                            const auto it = mat->textures.find(slot_decl.name);
+                            if (it != mat->textures.end()) { th = it->second; }
+                        }
+                        unsigned int gl_id = 0;
+                        if (th.is_valid() && impl_->texture_pool.is_valid(th)) {
+                            gl_id = impl_->textures[th.index].gl_id;
+                        }
+                        glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + slot_decl.unit));
+                        glBindTexture(GL_TEXTURE_2D, gl_id);
+                        const int sl = glGetUniformLocation(program, slot_decl.name.c_str());
+                        if (sl >= 0) { glUniform1i(sl, slot_decl.unit); }
+                    }
+                }
+
+                // ---- Joint matrices (skinning) ----
+                if (!pd.joint_palette.empty()) {
+                    const int jloc = glGetUniformLocation(program, "u_joint_matrices");
+                    if (jloc >= 0) {
+                        glUniformMatrix4fv(jloc,
+                            static_cast<GLsizei>(pd.joint_palette.size()),
+                            GL_FALSE,
+                            reinterpret_cast<const float*>(pd.joint_palette.data()));
+                    }
+                }
+            }
+        }
+
+        glBindVertexArray(pd.vao);
+        if (pd.index_type == MeshIndexType::U16) {
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(pd.count), GL_UNSIGNED_SHORT, nullptr);
+        } else if (pd.index_type == MeshIndexType::U32) {
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(pd.count), GL_UNSIGNED_INT, nullptr);
+        } else {
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(pd.count));
+        }
+    }
+
+    // ---- Particle instanced billboard draw ----
+    if (!impl_->particle_batches_buf.empty()) {
+        // Lazy init GL resources on first particle draw
+        if (impl_->particle_quad_vao == 0) {
+            static constexpr float k_quad_verts[12] = {
+                -0.5f, -0.5f,  0.5f, -0.5f,  0.5f,  0.5f,
+                -0.5f, -0.5f,  0.5f,  0.5f, -0.5f,  0.5f,
+            };
+            glGenVertexArrays(1, &impl_->particle_quad_vao);
+            glGenBuffers(1,     &impl_->particle_quad_vbo);
+            glGenBuffers(1,     &impl_->particle_inst_vbo);
+
+            glBindVertexArray(impl_->particle_quad_vao);
+
+            // Location 0: quad corner (vec2, per-vertex, divisor 0)
+            glBindBuffer(GL_ARRAY_BUFFER, impl_->particle_quad_vbo);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(k_quad_verts), k_quad_verts, GL_STATIC_DRAW);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+
+            // Locations 1-6: per-instance attributes from ParticleInstance
+            // Layout (total 44 bytes): pos(12) size(4) color(16) opacity(4) rotation(4) atlas_frame(4)
+            glBindBuffer(GL_ARRAY_BUFFER, impl_->particle_inst_vbo);
+            static constexpr GLsizei k_inst_stride = 44;
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, k_inst_stride, reinterpret_cast<const void*>(0));
+            glVertexAttribDivisor(1, 1);
+            glEnableVertexAttribArray(2);
+            glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, k_inst_stride, reinterpret_cast<const void*>(12));
+            glVertexAttribDivisor(2, 1);
+            glEnableVertexAttribArray(3);
+            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, k_inst_stride, reinterpret_cast<const void*>(36));
+            glVertexAttribDivisor(3, 1);
+            glEnableVertexAttribArray(4);
+            glVertexAttribIPointer(4, 1, GL_UNSIGNED_INT, k_inst_stride, reinterpret_cast<const void*>(40));
+            glVertexAttribDivisor(4, 1);
+            glEnableVertexAttribArray(5);
+            glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, k_inst_stride, reinterpret_cast<const void*>(16));
+            glVertexAttribDivisor(5, 1);
+            glEnableVertexAttribArray(6);
+            glVertexAttribPointer(6, 1, GL_FLOAT, GL_FALSE, k_inst_stride, reinterpret_cast<const void*>(32));
+            glVertexAttribDivisor(6, 1);
+
+            glBindVertexArray(0);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+            // Allocate instance buffer large enough for peak particle count
+            const GLsizeiptr inst_bytes =
+                static_cast<GLsizeiptr>(impl_->active.particle_capacity) * k_inst_stride;
+            glBindBuffer(GL_ARRAY_BUFFER, impl_->particle_inst_vbo);
+            glBufferData(GL_ARRAY_BUFFER, inst_bytes, nullptr, GL_STREAM_DRAW);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+            // 1×1 white fallback for batches without an atlas texture
+            glGenTextures(1, &impl_->particle_white_tex);
+            glBindTexture(GL_TEXTURE_2D, impl_->particle_white_tex);
+            static constexpr GLubyte k_white[4] = {255, 255, 255, 255};
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, k_white);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+
+        // Find the "mgl3d.particle" package and its compiled programs
+        const PackageRecord* part_pkg = nullptr;
+        for (const PackageRecord& p : impl_->packages) {
+            if (p.decl.name == "mgl3d.particle") { part_pkg = &p; break; }
+        }
+
+        if (part_pkg && part_pkg->gl_programs.size() >= 2) {
+            glDepthMask(GL_FALSE);
+            glEnable(GL_BLEND);
+            glBindVertexArray(impl_->particle_quad_vao);
+            glActiveTexture(GL_TEXTURE0);
+
+            for (const ParticleBatchDesc& batch : impl_->particle_batches_buf) {
+                if (batch.count == 0) { continue; }
+
+                const unsigned int prog = batch.additive_blend
+                    ? part_pkg->gl_programs[1]
+                    : part_pkg->gl_programs[0];
+                if (prog == 0) { continue; }
+
+                // Stream per-instance data for this batch
+                const GLsizeiptr batch_bytes =
+                    static_cast<GLsizeiptr>(batch.count) * 44;
+                glBindBuffer(GL_ARRAY_BUFFER, impl_->particle_inst_vbo);
+                glBufferSubData(GL_ARRAY_BUFFER, 0, batch_bytes, batch.particles);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+                if (batch.additive_blend) {
+                    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+                } else {
+                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                }
+
+                glUseProgram(prog);
+
+                int loc;
+                loc = glGetUniformLocation(prog, "u_view");
+                if (loc >= 0) {
+                    glUniformMatrix4fv(loc, 1, GL_FALSE,
+                        reinterpret_cast<const float*>(&impl_->last_view_matrix));
+                }
+                loc = glGetUniformLocation(prog, "u_proj");
+                if (loc >= 0) {
+                    glUniformMatrix4fv(loc, 1, GL_FALSE,
+                        reinterpret_cast<const float*>(&impl_->last_proj_matrix));
+                }
+                const float inv_cols = batch.atlas_cols > 0
+                    ? 1.0f / static_cast<float>(batch.atlas_cols) : 1.0f;
+                const float inv_rows = batch.atlas_rows > 0
+                    ? 1.0f / static_cast<float>(batch.atlas_rows) : 1.0f;
+                loc = glGetUniformLocation(prog, "u_atlas_inv_cols");
+                if (loc >= 0) { glUniform1f(loc, inv_cols); }
+                loc = glGetUniformLocation(prog, "u_atlas_inv_rows");
+                if (loc >= 0) { glUniform1f(loc, inv_rows); }
+
+                unsigned int atlas_gl_id = impl_->particle_white_tex;
+                if (batch.atlas_texture.is_valid() &&
+                    impl_->texture_pool.is_valid(batch.atlas_texture)) {
+                    atlas_gl_id = impl_->textures[batch.atlas_texture.index].gl_id;
+                }
+                glBindTexture(GL_TEXTURE_2D, atlas_gl_id);
+                loc = glGetUniformLocation(prog, "u_atlas");
+                if (loc >= 0) { glUniform1i(loc, 0); }
+
+                glDrawArraysInstanced(GL_TRIANGLES, 0, 6,
+                    static_cast<GLsizei>(batch.count));
+            }
+
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+        }
+    }
+
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glActiveTexture(GL_TEXTURE0);
+    glDisable(GL_DEPTH_TEST);
+    if (render_mode == 0) { glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); }
+}
+
+void RenderSystem::shutdown_gl() noexcept {
+    if (!impl_->gl_ready_) { return; }
+    for (auto& mr : impl_->meshes) { impl_->delete_mesh_gl(mr); }
+    for (auto& tr : impl_->textures) {
+        if (tr.gl_id != 0) { glDeleteTextures(1, &tr.gl_id); tr.gl_id = 0; }
+    }
+    for (auto& pkg : impl_->packages) {
+        for (auto& prog : pkg.gl_programs) {
+            if (prog != 0) { glDeleteProgram(prog); prog = 0; }
+        }
+        pkg.gl_programs.clear();
+    }
+    if (impl_->geo_program_ != 0) {
+        glDeleteProgram(impl_->geo_program_);
+        impl_->geo_program_     = 0;
+        impl_->geo_mvp_uniform_ = -1;
+    }
+    if (impl_->particle_quad_vao  != 0) { glDeleteVertexArrays(1, &impl_->particle_quad_vao);  impl_->particle_quad_vao  = 0; }
+    if (impl_->particle_quad_vbo  != 0) { glDeleteBuffers(1,       &impl_->particle_quad_vbo);  impl_->particle_quad_vbo  = 0; }
+    if (impl_->particle_inst_vbo  != 0) { glDeleteBuffers(1,       &impl_->particle_inst_vbo);  impl_->particle_inst_vbo  = 0; }
+    if (impl_->particle_white_tex != 0) { glDeleteTextures(1,      &impl_->particle_white_tex); impl_->particle_white_tex = 0; }
+    impl_->gl_ready_ = false;
 }
 
 }  // namespace mgl3d

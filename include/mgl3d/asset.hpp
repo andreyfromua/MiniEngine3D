@@ -111,6 +111,7 @@ struct ModelPrimitive {
     SubresourceId id;
     MeshHandle mesh;
     MaterialHandle material;
+    MaterialInstanceHandle material_instance;
     std::int32_t node_index{-1};
     Aabb bounds;
 };

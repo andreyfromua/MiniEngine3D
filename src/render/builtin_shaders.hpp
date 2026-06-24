@@ -95,6 +95,11 @@ layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec4 a_tangent;
 layout(location = 3) in vec2 a_uv;
+#ifdef WITH_SKIN
+layout(location = 5) in vec4 a_joints;
+layout(location = 6) in vec4 a_weights;
+uniform mat4 u_joint_matrices[128];
+#endif
 
 uniform mat4 u_mvp;
 uniform mat4 u_model;
@@ -107,14 +112,28 @@ out vec3 v_bitangent;
 out vec2 v_uv;
 
 void main() {
-    vec4 world  = u_model * vec4(a_position, 1.0);
+    vec3 pos = a_position;
+    vec3 nor = a_normal;
+    vec3 tan = a_tangent.xyz;
+#ifdef WITH_SKIN
+    mat4 skin_mat =
+        a_weights.x * u_joint_matrices[int(a_joints.x)] +
+        a_weights.y * u_joint_matrices[int(a_joints.y)] +
+        a_weights.z * u_joint_matrices[int(a_joints.z)] +
+        a_weights.w * u_joint_matrices[int(a_joints.w)];
+    mat3 skin_rot = mat3(skin_mat);
+    pos = (skin_mat * vec4(pos, 1.0)).xyz;
+    nor = skin_rot * nor;
+    tan = skin_rot * tan;
+#endif
+    vec4 world  = u_model * vec4(pos, 1.0);
     v_world_pos = world.xyz;
-    v_normal    = normalize(u_normal_mat * a_normal);
-    vec3 t      = normalize(u_normal_mat * a_tangent.xyz);
+    v_normal    = normalize(u_normal_mat * nor);
+    vec3 t      = normalize(u_normal_mat * tan);
     v_tangent   = t;
     v_bitangent = cross(v_normal, t) * a_tangent.w;
     v_uv        = a_uv;
-    gl_Position = u_mvp * vec4(a_position, 1.0);
+    gl_Position = u_mvp * vec4(pos, 1.0);
 }
 )glsl";
 

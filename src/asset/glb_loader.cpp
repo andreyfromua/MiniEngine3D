@@ -227,16 +227,13 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
     // ---- Register materials ----
     const std::size_t mat_count = data->materials_count;
     std::vector<MaterialHandle> mat_handles(mat_count);
-
-    // We need a shader package handle — use a sentinel (null) since E5f adds actual
-    // GPU program compilation.  E3 registers the CPU material metadata only.
-    ShaderPackageHandle dummy_pkg{};
+    std::vector<MaterialInstanceHandle> mat_inst_handles(mat_count);
 
     for (std::size_t i = 0; i < mat_count; ++i) {
         const cgltf_material& m = data->materials[i];
 
         MaterialDesc md;
-        md.package = dummy_pkg;
+        md.package = render.find_package_by_name(m.unlit ? "mgl3d.unlit" : "mgl3d.standard");
 
         // Pipeline state
         md.pipeline.double_sided = (m.double_sided != 0);
@@ -263,16 +260,14 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
             // Base color
             if (pbr.base_color_texture.texture) {
                 MaterialTextureBinding b;
-                b.slot    = "base_color";
+                b.slot    = "u_base_color_tex";
                 b.texture = tex_handle(pbr.base_color_texture.texture);
                 md.textures.push_back(b);
-                // Base color is sRGB
                 (void)make_sampler(pbr.base_color_texture.texture);
             }
-            // Base color factor as a parameter
             {
                 MaterialParamBinding p;
-                p.name  = "base_color_factor";
+                p.name  = "u_base_color_factor";
                 p.value = ShaderParamValue::make_color(Color{
                     pbr.base_color_factor[0],
                     pbr.base_color_factor[1],
@@ -284,19 +279,19 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
             // Metallic-roughness
             if (pbr.metallic_roughness_texture.texture) {
                 MaterialTextureBinding b;
-                b.slot    = "metallic_roughness";
+                b.slot    = "u_metallic_roughness_tex";
                 b.texture = tex_handle(pbr.metallic_roughness_texture.texture);
                 md.textures.push_back(b);
             }
             {
                 MaterialParamBinding p;
-                p.name  = "metallic_factor";
+                p.name  = "u_metallic_factor";
                 p.value = ShaderParamValue::make_scalar(pbr.metallic_factor);
                 md.parameters.push_back(p);
             }
             {
                 MaterialParamBinding p;
-                p.name  = "roughness_factor";
+                p.name  = "u_roughness_factor";
                 p.value = ShaderParamValue::make_scalar(pbr.roughness_factor);
                 md.parameters.push_back(p);
             }
@@ -305,11 +300,11 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
         // Normal map
         if (m.normal_texture.texture) {
             MaterialTextureBinding b;
-            b.slot    = "normal_map";
+            b.slot    = "u_normal_tex";
             b.texture = tex_handle(m.normal_texture.texture);
             md.textures.push_back(b);
             MaterialParamBinding p;
-            p.name  = "normal_scale";
+            p.name  = "u_normal_scale";
             p.value = ShaderParamValue::make_scalar(m.normal_texture.scale);
             md.parameters.push_back(p);
         }
@@ -317,11 +312,11 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
         // Occlusion
         if (m.occlusion_texture.texture) {
             MaterialTextureBinding b;
-            b.slot    = "occlusion";
+            b.slot    = "u_occlusion_tex";
             b.texture = tex_handle(m.occlusion_texture.texture);
             md.textures.push_back(b);
             MaterialParamBinding p;
-            p.name  = "occlusion_strength";
+            p.name  = "u_occlusion_strength";
             p.value = ShaderParamValue::make_scalar(m.occlusion_texture.scale);
             md.parameters.push_back(p);
         }
@@ -329,13 +324,13 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
         // Emissive
         if (m.emissive_texture.texture) {
             MaterialTextureBinding b;
-            b.slot    = "emissive";
+            b.slot    = "u_emissive_tex";
             b.texture = tex_handle(m.emissive_texture.texture);
             md.textures.push_back(b);
         }
         {
             MaterialParamBinding p;
-            p.name  = "emissive_factor";
+            p.name  = "u_emissive_factor";
             p.value = ShaderParamValue::make_vec3({
                 m.emissive_factor[0],
                 m.emissive_factor[1],
@@ -343,11 +338,31 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
             md.parameters.push_back(p);
         }
 
+        // Alpha mode and cutoff
+        {
+            const int alpha_mode =
+                (m.alpha_mode == cgltf_alpha_mode_mask)  ? 1 :
+                (m.alpha_mode == cgltf_alpha_mode_blend) ? 2 : 0;
+            MaterialParamBinding p;
+            p.name  = "u_alpha_mode";
+            p.value = ShaderParamValue::make_int(alpha_mode);
+            md.parameters.push_back(p);
+        }
+        {
+            MaterialParamBinding p;
+            p.name  = "u_alpha_cutoff";
+            p.value = ShaderParamValue::make_scalar(m.alpha_cutoff);
+            md.parameters.push_back(p);
+        }
+
         MaterialHandle mh;
-        // create_material validates the package handle; since dummy_pkg is null,
-        // it will fail validation — we register the material description only and
-        // store a null handle until E5f wires up the shader package.
-        (void)render.create_material(md, mh);
+        if (render.create_material(md, mh)) {
+            MaterialInstanceDesc id;
+            id.base = mh;
+            MaterialInstanceHandle ih;
+            (void)render.create_material_instance(id, ih);
+            mat_inst_handles[i] = ih;
+        }
         mat_handles[i] = mh;
     }
 
@@ -455,24 +470,28 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
             const cgltf_accessor* tan_acc = find_attr(&prim, cgltf_attribute_type_tangent);
             const cgltf_accessor* uv_acc  = find_attr(&prim, cgltf_attribute_type_texcoord);
             const cgltf_accessor* col_acc = find_attr(&prim, cgltf_attribute_type_color);
+            const cgltf_accessor* jnt_acc = find_attr(&prim, cgltf_attribute_type_joints);
+            const cgltf_accessor* wgt_acc = find_attr(&prim, cgltf_attribute_type_weights);
 
-            // Build interleaved vertex buffer: pos(3) nor(3) tan(4) uv(2) col(4)
-            // Use zeros for absent attributes.
+            // Build interleaved vertex buffer:
+            // pos(3) nor(3) tan(4) uv(2) col(4) joints(4) weights(4) = 24 floats
+            // Use zeros/identity for absent attributes.
             const std::size_t vc = pos_acc->count;
-            constexpr std::uint32_t stride = 3 + 3 + 4 + 2 + 4;  // 16 floats
+            constexpr std::uint32_t stride = 3 + 3 + 4 + 2 + 4 + 4 + 4;  // 24 floats
 
             MeshDesc md;
             md.topology = PrimitiveTopology::Triangles;
             md.vertex_count = static_cast<std::uint32_t>(vc);
             md.layout.stride_floats = stride;
 
-            int loc = 0;
             md.layout.attributes = {
-                {VertexSemantic::Position, loc++},
-                {VertexSemantic::Normal,   loc++},
-                {VertexSemantic::Tangent,  loc++},
-                {VertexSemantic::TexCoord0,loc++},
-                {VertexSemantic::Color0,   loc++},
+                {VertexSemantic::Position, 0},
+                {VertexSemantic::Normal,   1},
+                {VertexSemantic::Tangent,  2},
+                {VertexSemantic::TexCoord0,3},
+                {VertexSemantic::Color0,   4},
+                {VertexSemantic::Joints0,  5},
+                {VertexSemantic::Weights0, 6},
             };
 
             md.vertex_data.resize(vc * stride, 0.0f);
@@ -527,6 +546,21 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
                 } else {
                     dst[12] = dst[13] = dst[14] = dst[15] = 1.0f;
                 }
+
+                // Joints0 (bone indices as floats)
+                if (jnt_acc) {
+                    float j4[4] = {0, 0, 0, 0};
+                    read_float4(jnt_acc, vi, j4);
+                    dst[16] = j4[0]; dst[17] = j4[1]; dst[18] = j4[2]; dst[19] = j4[3];
+                }
+                // Weights0
+                if (wgt_acc) {
+                    float w4[4] = {1, 0, 0, 0};
+                    read_float4(wgt_acc, vi, w4);
+                    dst[20] = w4[0]; dst[21] = w4[1]; dst[22] = w4[2]; dst[23] = w4[3];
+                } else {
+                    dst[20] = 1.0f; dst[21] = dst[22] = dst[23] = 0.0f;
+                }
             }
             md.bounds = first ? Aabb{} : bounds;
 
@@ -543,17 +577,21 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
 
             // Material handle
             MaterialHandle mat_h;
+            MaterialInstanceHandle mat_inst_h;
             if (prim.material) {
                 const std::size_t mi =
                     static_cast<std::size_t>(prim.material - data->materials);
-                if (mi < mat_handles.size()) { mat_h = mat_handles[mi]; }
+                if (mi < mat_handles.size()) {
+                    mat_h      = mat_handles[mi];
+                    mat_inst_h = mat_inst_handles[mi];
+                }
             }
 
             MeshHandle mesh_h;
             MeshInfo   mesh_info;
             if (render.create_mesh(md, mesh_h, mesh_info)) {
                 const std::uint64_t vb_bytes =
-                    static_cast<std::uint64_t>(vc) * stride * sizeof(float);
+                    static_cast<std::uint64_t>(vc) * static_cast<std::uint64_t>(stride) * sizeof(float);
                 const std::uint64_t ib_bytes =
                     static_cast<std::uint64_t>(md.indices.size()) * sizeof(std::uint32_t);
                 total_gpu_bytes += vb_bytes + ib_bytes;
@@ -564,9 +602,10 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
                 mp.id.type         = SubresourceType::MeshPrimitive;
                 mp.id.source_index = static_cast<std::uint32_t>(pi);
                 mp.id.source_name  = mesh_data.name ? mesh_data.name : "";
-                mp.mesh            = mesh_h;
-                mp.material        = mat_h;
-                mp.node_index      = node_idx;
+                mp.mesh              = mesh_h;
+                mp.material          = mat_h;
+                mp.material_instance = mat_inst_h;
+                mp.node_index        = node_idx;
                 mp.bounds          = md.bounds;
                 result.resource.primitives.push_back(std::move(mp));
             }

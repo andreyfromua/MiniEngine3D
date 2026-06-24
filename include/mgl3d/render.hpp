@@ -24,6 +24,7 @@
 #include <mgl3d/export.hpp>
 #include <mgl3d/handle.hpp>
 #include <mgl3d/math.hpp>
+#include <mgl3d/particle_render.hpp>
 #include <mgl3d/status.hpp>
 
 namespace mgl3d {
@@ -480,6 +481,10 @@ struct ParticleBatchDesc {
     SamplerHandle           sampler{};
     std::uint32_t           atlas_cols{1};
     std::uint32_t           atlas_rows{1};
+    ParticleBlend           blend_mode{ParticleBlend::PremultipliedAlpha};
+    ParticleAppearance      appearance{ParticleAppearance::SoftDisc};
+    float                   aspect_ratio{1.0f};
+    // Compatibility override for existing callers; prefer blend_mode.
     bool                    additive_blend{false};
     bool                    soft_depth{false};
     Mat4                    emitter_world_transform{Mat4::identity()};

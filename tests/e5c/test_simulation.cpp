@@ -133,3 +133,53 @@ TEST_CASE("local-space simulation: positions relative to emitter") {
     }
     CHECK(near_world_pos);
 }
+
+TEST_CASE("size grows smoothly over lifetime") {
+    ParticleSystem ps;
+    EmitterResourceDesc desc;
+    desc.emission_rate = 20.0f;
+    desc.lifetime = {1.0f, 1.0f};
+    desc.speed = {0.0f, 0.0f};
+    desc.initial_size = {0.25f, 0.25f};
+    desc.end_size_scale = 3.0f;
+    desc.max_particles = 8;
+
+    const auto resource = ps.register_emitter_resource(desc);
+    const auto emitter = ps.create_emitter(resource);
+    ps.start(emitter);
+    ps.update_fixed(0.1f);
+    const auto early = ps.emitter_render_data(emitter);
+    REQUIRE(early.count > 0);
+    const float early_size = early.particles[0].size;
+
+    ps.stop_emitting(emitter);
+    ps.update_fixed(0.4f);
+    const auto later = ps.emitter_render_data(emitter);
+    REQUIRE(later.count > 0);
+    CHECK(later.particles[0].size > early_size);
+}
+
+TEST_CASE("appearance atlas and aspect settings reach render data") {
+    ParticleSystem ps;
+    EmitterResourceDesc desc;
+    desc.emission_rate = 20.0f;
+    desc.lifetime = {1.0f, 1.0f};
+    desc.appearance = ParticleAppearance::Smoke;
+    desc.blend_mode = ParticleBlend::PremultipliedAlpha;
+    desc.aspect_ratio = 1.4f;
+    desc.atlas.cols = 4;
+    desc.atlas.rows = 2;
+    desc.max_particles = 8;
+
+    const auto resource = ps.register_emitter_resource(desc);
+    const auto emitter = ps.create_emitter(resource);
+    ps.start(emitter);
+    ps.update_fixed(0.1f);
+
+    const auto render = ps.emitter_render_data(emitter);
+    CHECK(render.appearance == ParticleAppearance::Smoke);
+    CHECK(render.blend_mode == ParticleBlend::PremultipliedAlpha);
+    CHECK(render.aspect_ratio == doctest::Approx(1.4f));
+    CHECK(render.atlas_cols == 4u);
+    CHECK(render.atlas_rows == 2u);
+}

@@ -31,13 +31,19 @@ static EmitterResourceDesc make_fire_emitter() {
     d.direction        = {0.0f, 1.0f, 0.0f};
     d.spread_angle     = 0.35f;
     d.acceleration     = {0.0f, 0.5f, 0.0f};
+    d.turbulence_strength = 0.8f;
+    d.turbulence_frequency = 7.0f;
     d.initial_size     = {0.1f, 0.25f};
+    d.end_size_scale   = 0.3f;
+    d.fade_in_fraction = 0.08f;
     d.color_start      = Color{1.0f, 0.6f, 0.1f, 1.0f};
     d.color_end        = Color{0.8f, 0.1f, 0.0f, 0.0f};
     d.opacity_start    = {0.9f, 1.0f};
     d.opacity_end      = {0.0f, 0.0f};
     d.max_particles    = 128;
     d.blend_mode       = ParticleBlend::Additive;
+    d.appearance       = ParticleAppearance::Flame;
+    d.aspect_ratio     = 0.62f;
     d.readability      = ReadabilityTier::Decorative;
     return d;
 }
@@ -53,13 +59,18 @@ static EmitterResourceDesc make_smoke_emitter() {
     d.direction        = {0.0f, 1.0f, 0.0f};
     d.spread_angle     = 0.6f;
     d.acceleration     = {0.1f, 0.2f, 0.0f};
+    d.turbulence_strength = 0.22f;
+    d.turbulence_frequency = 1.7f;
     d.initial_size     = {0.3f, 0.5f};
+    d.end_size_scale   = 3.0f;
+    d.fade_in_fraction = 0.16f;
     d.color_start      = Color{0.4f, 0.4f, 0.4f, 1.0f};
-    d.color_end        = Color{0.7f, 0.7f, 0.7f, 0.0f};
+    d.color_end        = Color{0.7f, 0.7f, 0.7f, 1.0f};
     d.opacity_start    = {0.5f, 0.7f};
     d.opacity_end      = {0.0f, 0.0f};
     d.max_particles    = 64;
     d.blend_mode       = ParticleBlend::PremultipliedAlpha;
+    d.appearance       = ParticleAppearance::Smoke;
     d.readability      = ReadabilityTier::Decorative;
     return d;
 }
@@ -84,6 +95,8 @@ static EmitterResourceDesc make_spark_emitter() {
     d.opacity_end      = {0.0f, 0.0f};
     d.max_particles    = 64;
     d.blend_mode       = ParticleBlend::Additive;
+    d.appearance       = ParticleAppearance::SoftDisc;
+    d.aspect_ratio     = 0.28f;
     d.readability      = ReadabilityTier::Essential;
     return d;
 }
@@ -186,9 +199,12 @@ int main() {
             "ParticleRenderEntry and ParticleInstance must have the same layout");
         batch.particles  = reinterpret_cast<const ParticleInstance*>(rd.particles);
         batch.count      = rd.count;
-        batch.atlas_cols = 1;
-        batch.atlas_rows = 1;
-        batch.additive_blend = (rd.blend_mode == ParticleBlend::Additive);
+        batch.atlas_cols = rd.atlas_cols;
+        batch.atlas_rows = rd.atlas_rows;
+        batch.blend_mode = rd.blend_mode;
+        batch.appearance = rd.appearance;
+        batch.aspect_ratio = rd.aspect_ratio;
+        batch.soft_depth = rd.soft_depth;
         batch.emitter_world_transform = rd.world_transform;
 
         renderer.submit_particle_batch(batch);

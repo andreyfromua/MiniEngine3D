@@ -218,6 +218,7 @@ struct RenderSystem::Impl {
 
     // E5f: per-frame particle batch submission buffer
     std::vector<ParticleBatchDesc> particle_batches_buf;
+    std::vector<ParticleInstance> particle_upload_scratch;
 
     // Particle instanced rendering GL resources (created lazily)
     GLuint particle_quad_vao{0};
@@ -2050,6 +2051,8 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
             glBindBuffer(GL_ARRAY_BUFFER, impl_->particle_inst_vbo);
             glBufferData(GL_ARRAY_BUFFER, inst_bytes, nullptr, GL_STREAM_DRAW);
             glBindBuffer(GL_ARRAY_BUFFER, 0);
+            impl_->particle_upload_scratch.reserve(
+                static_cast<std::size_t>(std::max(0, impl_->active.particle_capacity)));
 
             // 1×1 white fallback for batches without an atlas texture
             glGenTextures(1, &impl_->particle_white_tex);
@@ -2068,30 +2071,57 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
         }
 
         if (part_pkg && part_pkg->gl_programs.size() >= 2) {
-            glDepthMask(GL_FALSE);
-            glEnable(GL_BLEND);
             glBindVertexArray(impl_->particle_quad_vao);
             glActiveTexture(GL_TEXTURE0);
 
             for (const ParticleBatchDesc& batch : impl_->particle_batches_buf) {
                 if (batch.count == 0) { continue; }
 
-                const unsigned int prog = batch.additive_blend
+                const ParticleBlend blend = batch.additive_blend
+                    ? ParticleBlend::Additive : batch.blend_mode;
+                const unsigned int prog = blend == ParticleBlend::Additive
                     ? part_pkg->gl_programs[1]
                     : part_pkg->gl_programs[0];
                 if (prog == 0) { continue; }
 
+                const std::uint32_t draw_count = std::min(
+                    batch.count,
+                    static_cast<std::uint32_t>(std::max(0, impl_->active.particle_capacity)));
+                if (draw_count == 0) { continue; }
+
+                const ParticleInstance* upload_particles = batch.particles;
+                if (blend == ParticleBlend::PremultipliedAlpha && draw_count > 1) {
+                    impl_->particle_upload_scratch.assign(
+                        batch.particles, batch.particles + draw_count);
+                    const Mat4& view = impl_->last_view_matrix;
+                    std::sort(
+                        impl_->particle_upload_scratch.begin(),
+                        impl_->particle_upload_scratch.end(),
+                        [&view](const ParticleInstance& a, const ParticleInstance& b) {
+                            return transform_point(view, a.position).z
+                                < transform_point(view, b.position).z;
+                        });
+                    upload_particles = impl_->particle_upload_scratch.data();
+                }
+
                 // Stream per-instance data for this batch
                 const GLsizeiptr batch_bytes =
-                    static_cast<GLsizeiptr>(batch.count) * 44;
+                    static_cast<GLsizeiptr>(draw_count) * 44;
                 glBindBuffer(GL_ARRAY_BUFFER, impl_->particle_inst_vbo);
-                glBufferSubData(GL_ARRAY_BUFFER, 0, batch_bytes, batch.particles);
+                glBufferSubData(GL_ARRAY_BUFFER, 0, batch_bytes, upload_particles);
                 glBindBuffer(GL_ARRAY_BUFFER, 0);
 
-                if (batch.additive_blend) {
+                if (blend == ParticleBlend::Masked) {
+                    glDisable(GL_BLEND);
+                    glDepthMask(GL_TRUE);
+                } else if (blend == ParticleBlend::Additive) {
+                    glEnable(GL_BLEND);
+                    glDepthMask(GL_FALSE);
                     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
                 } else {
-                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    glEnable(GL_BLEND);
+                    glDepthMask(GL_FALSE);
+                    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                 }
 
                 glUseProgram(prog);
@@ -2115,6 +2145,20 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
                 if (loc >= 0) { glUniform1f(loc, inv_cols); }
                 loc = glGetUniformLocation(prog, "u_atlas_inv_rows");
                 if (loc >= 0) { glUniform1f(loc, inv_rows); }
+                loc = glGetUniformLocation(prog, "u_aspect_ratio");
+                if (loc >= 0) { glUniform1f(loc, std::max(0.05f, batch.aspect_ratio)); }
+                loc = glGetUniformLocation(prog, "u_appearance");
+                if (loc >= 0) {
+                    glUniform1i(loc, static_cast<int>(batch.appearance));
+                }
+                loc = glGetUniformLocation(prog, "u_premultiplied");
+                if (loc >= 0) {
+                    glUniform1i(loc, blend == ParticleBlend::PremultipliedAlpha ? 1 : 0);
+                }
+                loc = glGetUniformLocation(prog, "u_masked");
+                if (loc >= 0) {
+                    glUniform1i(loc, blend == ParticleBlend::Masked ? 1 : 0);
+                }
 
                 unsigned int atlas_gl_id = impl_->particle_white_tex;
                 if (batch.atlas_texture.is_valid() &&
@@ -2126,7 +2170,7 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
                 if (loc >= 0) { glUniform1i(loc, 0); }
 
                 glDrawArraysInstanced(GL_TRIANGLES, 0, 6,
-                    static_cast<GLsizei>(batch.count));
+                    static_cast<GLsizei>(draw_count));
             }
 
             glDepthMask(GL_TRUE);

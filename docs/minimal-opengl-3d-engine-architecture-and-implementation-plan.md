@@ -154,7 +154,10 @@ The initial runtime is single-threaded except for asynchronous platform/backend 
 ### 1.9 Particle, Audio, UI, and Quality Strategy
 
 - Particle emitters compile validated resource data into fixed-capacity structure-of-arrays pools and instanced render submissions.
-- Particle simulation and rendering remain separate so deterministic fixed updates can coexist with presentation-time effects.
+- Particle simulation and rendering remain separate so deterministic fixed updates can coexist with presentation-time effects. Per-particle drag and turbulence phase are sampled once at spawn; lifetime growth and fade remain deterministic and allocation-free.
+- Atlas-free particles use explicit procedural soft-disc, tapered-flame, or irregular-smoke coverage masks instead of an opaque white quad. Authored atlases can opt out through the Textured appearance mode.
+- Premultiplied-alpha particles output premultiplied colour and use `ONE, ONE_MINUS_SRC_ALPHA`; additive and masked particles retain distinct state. Alpha smoke is sorted back-to-front within its bounded batch before upload.
+- Shape coverage, randomized rotation, aspect ratio, size-over-life, short fade-in, turbulent drift, and correct blend state are the minimum visual-fidelity stack for fire and smoke. Soft particles remain a separate depth-intersection feature rather than a substitute for alpha coverage.
 - Audio commands use engine handles and a private miniaudio/stb_vorbis adapter; stream buffers and audio-clock fades do not depend on frame rate.
 - UI rendering is a small retained resource layer plus fixed-capacity immediate diagnostic controls, not a general application UI framework.
 - The immutable capability report is produced once after backend initialization; mutable quality settings coordinate renderer, particles, and audio at safe boundaries.
@@ -333,6 +336,7 @@ E5 is divided into accepted subincrements:
 
 - [x] Implement emitter resource validation, spawn shapes, burst/continuous emission, deterministic random ranges, local/world simulation, curves, and atlas animation.
 - [x] Implement fixed-capacity pools, overflow policies, instanced billboards, layers/blends, soft-depth capability fallback, density tiers, and diagnostics.
+- [x] Replace opaque atlas-free quads with procedural soft/flame/smoke coverage; add aspect ratio, size-over-life, fade-in, spawn-stable drag/turbulence, correct premultiplied blending, and bounded back-to-front alpha sorting.
 
 #### E5d — Audio
 
@@ -367,7 +371,7 @@ Implementation tasks:
 - [x] **Render-scale and present.** Apply the internal render-scale resolution and upscale/present to the swapchain.
 - [x] **Offscreen→primary execution.** Render offscreen views into their targets and sample them in the primary view; recreate primary/offscreen attachments on resize, render-scale change, and quality transition without exposing stale textures.
 - [x] **Instanced GL submission.** Consume the E2a batched instance groups with per-instance transform/tint/param vertex streams.
-- [x] **Particle GL submission.** Wire the E5c CPU particle render data into instanced billboard draw calls with atlas sampling, blend modes, and optional soft-depth fade.
+- [x] **Particle GL submission.** Wire the E5c CPU particle render data into instanced billboard draw calls with atlas sampling, procedural atlas-free coverage masks, aspect control, correct masked/additive/premultiplied blend state, and bounded alpha sorting. Optional soft-depth fade is capability-gated separately.
 - [x] Complete the particle laboratory using public APIs only. *(carried from E5c)*
 - [x] Bind validated tweens to camera, light, and material targets. *(carried from E5a)*
 
@@ -418,6 +422,7 @@ Exit gates:
 - [ ] The showcase loads, displays, and animates a model on native OpenGL and WebGL2 using only public APIs.
 - [ ] All ImGui control panels (lighting, materials, animation, particles, rendering mode) visibly affect the scene in real time; equivalent keyboard shortcuts produce the same effect.
 - [ ] Lighting, material/quality, and animation controls visibly affect the scene and stay within the specification budgets.
+- [ ] Fire and smoke have soft, irregular silhouettes with no visible rectangular billboard boundary; flames taper and flicker, smoke fades in, expands, drifts, overlaps back-to-front, and fades out without dark blend fringes.
 - [ ] **Models render with full PBR texturing**: base colour, normal maps (TBN), metallic-roughness, ambient occlusion, and emissive channels are all applied from GLB material data; switching to Wireframe or Solid mode in the rendering panel correctly overrides the shading.
 - [ ] **Rendering Mode panel** (F5) cycles between Wireframe, Solid, Textured, and Full PBR; each mode produces a visually distinct result on a textured model.
 - [ ] **Animation system advances correctly**: skeletal poses update in lock-step with fixed ticks; `update_presentation(alpha)` is called each frame so pose interpolation is smooth between ticks; the animation panel controls (play/pause/seek/speed/loop/cross-fade) drive visible changes in the displayed pose.
@@ -804,7 +809,7 @@ Project warnings are errors in first-party CI targets, while third-party warning
 - Paths, distance/tangent sampling, followers, markers, degenerate input, and tween sequencing/cancellation/time domains.
 - Collision overlap/ray/sweep, stable conditional-filter ordering, Ignore/Overlap/Block responses, one-way/drop-through boundaries, step acceptance, slope classification, ground snap, ceiling clearance, moving support, masks, and triggers.
 - Audio voice limits, priority, bus gain, OGG decode, loop boundaries, fades/cross-fades, underruns, and mock-device command lifetime.
-- Particle shapes, bursts/rates, curves, local/world space, atlas playback, deterministic seeds, overflow, suspension caps, and quality transitions.
+- Particle shapes, bursts/rates, size/fade evolution, spawn-stable drag and turbulence, render appearance/aspect propagation, local/world space, atlas playback, deterministic seeds, overflow, suspension caps, and quality transitions.
 - Capability reports, quality clamping, transactional transitions/failure rollback, manifest IDs, fallback contents, atomic model instantiation/mapping/rollback, active/visible inheritance, scene lifetime, and diagnostic UI behavior.
 
 ### 5.3 Integration Tests
@@ -840,7 +845,7 @@ Project warnings are errors in first-party CI targets, while third-party warning
 ### 5.5 Rendering Verification
 
 - Compare fixed-camera fixtures in linearized RGB using SSIM of at least 0.995 and at least 99.5% of color components within 3/255 absolute error unless a reviewed fixture declares a stricter threshold.
-- Cover fallback rendering, skinning, normal orientation, masking/transparency order, animated material parameters, foliage deformation, scrolling normals, particle atlas/blending, soft-depth fallback, shadows, post-processing, offscreen-to-primary sampling, and resize/high-DPI target recreation.
+- Cover fallback rendering, skinning, normal orientation, masking/transparency order, animated material parameters, foliage deformation, scrolling normals, particle procedural silhouettes, atlas sampling, blend correctness, alpha ordering, soft-depth fallback, shadows, post-processing, offscreen-to-primary sampling, and resize/high-DPI target recreation.
 - Maintain separately reviewed native and WebGL baselines where driver rasterization requires it; never overwrite a baseline automatically after failure.
 - Record renderer/API, device, driver/browser, quality settings, resolution, and fixture hash with every comparison artifact.
 

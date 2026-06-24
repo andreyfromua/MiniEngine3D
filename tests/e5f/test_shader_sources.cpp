@@ -67,6 +67,8 @@ TEST_CASE("mgl3d.particle shaders preprocess cleanly") {
     std::string v_out, f_out;
     CHECK(renderer.preprocess_shader("mgl3d.particle.vert", ShaderStage::Vertex, {}, false, v_out).is_ok());
     CHECK(renderer.preprocess_shader("mgl3d.particle.frag", ShaderStage::Fragment, {}, false, f_out).is_ok());
+    CHECK(f_out.find("particle_shape_mask") != std::string::npos);
+    CHECK(f_out.find("u_premultiplied") != std::string::npos);
 }
 
 TEST_CASE("post-processing shaders preprocess cleanly") {

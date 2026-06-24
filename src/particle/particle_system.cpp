@@ -34,6 +34,11 @@ static float rand_range(std::uint32_t& s, float lo, float hi) noexcept {
     return lo + rand_f(s) * (hi - lo);
 }
 
+static float smoothstep01(float value) noexcept {
+    const float t = std::clamp(value, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 // Global counter for nondeterministic seeds
 static std::uint32_t g_seed_counter = 1u;
 
@@ -55,6 +60,8 @@ struct ParticlePool {
     std::vector<float>         angular_velocity;
     std::vector<std::uint32_t> atlas_frame;
     std::vector<float>         atlas_frame_time;
+    std::vector<float>         drag_coefficient;
+    std::vector<float>         turbulence_phase;
     std::vector<bool>          alive;
     std::vector<std::uint32_t> free_slots;
     std::uint32_t capacity{0};
@@ -77,6 +84,8 @@ struct ParticlePool {
         angular_velocity.assign(cap, 0.0f);
         atlas_frame.assign(cap, 0u);
         atlas_frame_time.assign(cap, 0.0f);
+        drag_coefficient.assign(cap, 0.0f);
+        turbulence_phase.assign(cap, 0.0f);
         alive.assign(cap, false);
         render_entries.resize(cap);
         render_count = 0;
@@ -357,6 +366,8 @@ struct ParticleSystem::Impl {
         pool.rotation[slot] = rot_init;
         float ang_vel = rand_range(inst.rng_state, desc.angular_velocity.min, desc.angular_velocity.max);
         pool.angular_velocity[slot] = ang_vel;
+        pool.drag_coefficient[slot] = rand_range(inst.rng_state, desc.drag.min, desc.drag.max);
+        pool.turbulence_phase[slot] = rand_f(inst.rng_state) * 6.2831853f;
 
         // Atlas
         std::uint32_t total_frames = desc.atlas.cols * desc.atlas.rows;
@@ -457,20 +468,28 @@ struct ParticleSystem::Impl {
             Vec3 pos = pool.positions[i];
             Vec3 vel = pool.velocities[i];
 
-            pos = {pos.x + vel.x * dt, pos.y + vel.y * dt, pos.z + vel.z * dt};
-            vel = {
-                vel.x + desc.acceleration.x * dt,
-                vel.y + desc.acceleration.y * dt,
-                vel.z + desc.acceleration.z * dt
+            const float age_seconds = std::max(0.0f, lt_total - lt_rem);
+            const float phase = pool.turbulence_phase[i]
+                + std::max(0.0f, desc.turbulence_frequency) * age_seconds;
+            const Vec3 turbulence{
+                std::sin(phase),
+                0.15f * std::sin(phase * 0.73f + 1.7f),
+                std::cos(phase * 1.13f + 0.4f)
+            };
+            const Vec3 frame_acceleration{
+                desc.acceleration.x + turbulence.x * desc.turbulence_strength,
+                desc.acceleration.y + turbulence.y * desc.turbulence_strength,
+                desc.acceleration.z + turbulence.z * desc.turbulence_strength
             };
 
-            float drag_val = rand_range(inst.rng_state, desc.drag.min, desc.drag.max);
-            // But drag should be per-particle and consistent — for simulation use the midpoint
-            // Actually the spec says drag is a RangeF, so we use midpoint as the drag coefficient
-            // NOTE: each particle should have a fixed drag, but we don't store it per particle.
-            // Use midpoint for simulation consistency.
-            float drag_coeff = (desc.drag.min + desc.drag.max) * 0.5f;
-            (void)drag_val;
+            pos = {pos.x + vel.x * dt, pos.y + vel.y * dt, pos.z + vel.z * dt};
+            vel = {
+                vel.x + frame_acceleration.x * dt,
+                vel.y + frame_acceleration.y * dt,
+                vel.z + frame_acceleration.z * dt
+            };
+
+            const float drag_coeff = std::max(0.0f, pool.drag_coefficient[i]);
             float drag_factor = std::max(0.0f, 1.0f - drag_coeff * dt);
             vel = {vel.x * drag_factor, vel.y * drag_factor, vel.z * drag_factor};
 
@@ -494,7 +513,11 @@ struct ParticleSystem::Impl {
             // Opacity: lerp from opacity_start range to opacity_end range (use midpoints for sim)
             float op_s = (desc.opacity_start.min + desc.opacity_start.max) * 0.5f;
             float op_e = (desc.opacity_end.min   + desc.opacity_end.max)   * 0.5f;
-            pool.opacity[i] = op_s + (op_e - op_s) * t;
+            float fade_in = 1.0f;
+            if (desc.fade_in_fraction > 0.0f) {
+                fade_in = smoothstep01(t / std::min(desc.fade_in_fraction, 0.95f));
+            }
+            pool.opacity[i] = (op_s + (op_e - op_s) * t) * fade_in;
 
             // Rotation
             pool.rotation[i] += pool.angular_velocity[i] * dt;
@@ -535,7 +558,13 @@ struct ParticleSystem::Impl {
                 entry.position = transform_point(inst.world_transform, pool.positions[i]);
             }
 
-            entry.size        = pool.size[i];
+            const float total = pool.lifetime_total[i];
+            const float age = total > 0.0f
+                ? std::clamp(1.0f - pool.lifetime_remaining[i] / total, 0.0f, 1.0f)
+                : 1.0f;
+            const float size_scale = 1.0f
+                + (std::max(0.0f, desc.end_size_scale) - 1.0f) * smoothstep01(age);
+            entry.size        = pool.size[i] * size_scale;
             entry.color       = pool.color[i];
             entry.opacity     = pool.opacity[i];
             entry.rotation    = pool.rotation[i];
@@ -582,6 +611,13 @@ EmitterResourceHandle ParticleSystem::register_emitter_resource(EmitterResourceD
     if (h.index >= static_cast<std::uint32_t>(impl_->resources.size())) {
         impl_->resources.resize(h.index + 1u);
     }
+    desc.end_size_scale = std::max(0.0f, desc.end_size_scale);
+    desc.fade_in_fraction = std::clamp(desc.fade_in_fraction, 0.0f, 0.95f);
+    desc.turbulence_strength = std::max(0.0f, desc.turbulence_strength);
+    desc.turbulence_frequency = std::max(0.0f, desc.turbulence_frequency);
+    desc.aspect_ratio = std::clamp(desc.aspect_ratio, 0.05f, 20.0f);
+    desc.atlas.cols = std::max(1u, desc.atlas.cols);
+    desc.atlas.rows = std::max(1u, desc.atlas.rows);
     impl_->resources[h.index] = std::move(desc);
     return h;
 }
@@ -804,6 +840,10 @@ EmitterRenderData ParticleSystem::emitter_render_data(EmitterHandle h) const noe
         result.blend_mode      = desc->blend_mode;
         result.render_layer    = desc->render_layer;
         result.soft_depth      = impl_->quality_settings.soft_particles;
+        result.appearance      = desc->appearance;
+        result.aspect_ratio    = desc->aspect_ratio;
+        result.atlas_cols      = desc->atlas.cols;
+        result.atlas_rows      = desc->atlas.rows;
     }
 
     result.world_transform = inst->world_transform;

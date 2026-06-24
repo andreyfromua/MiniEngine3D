@@ -2,6 +2,7 @@
 #include <mgl3d/export.hpp>
 #include <mgl3d/handle.hpp>
 #include <mgl3d/math.hpp>
+#include <mgl3d/particle_render.hpp>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -18,7 +19,6 @@ enum class SpawnShape       : std::uint8_t { Point, Segment, Box, Circle, Sphere
 enum class SimulationSpace  : std::uint8_t { World, Local };
 enum class OverflowPolicy   : std::uint8_t { DropNewest, DropOldest, ReduceEmission };
 enum class BillboardMode    : std::uint8_t { CameraFacing, YAxisConstrained, WorldFixed };
-enum class ParticleBlend    : std::uint8_t { Masked, Additive, PremultipliedAlpha };
 enum class ParticleTimeDomain : std::uint8_t { Fixed, Presentation };
 enum class ReadabilityTier  : std::uint8_t { Essential, Decorative };
 enum class DensityTier      : std::uint8_t { Full, Reduced, Disabled };
@@ -65,9 +65,13 @@ struct EmitterResourceDesc {
     float          spread_angle{0.3926f};       // half-angle cone in radians (~22.5°)
     Vec3           acceleration{};
     RangeF         drag{0.0f, 0.0f};
+    float          turbulence_strength{0.0f};   // deterministic lateral acceleration
+    float          turbulence_frequency{1.0f};  // cycles/second-like angular frequency
 
     // Visual (linearly interpolated over lifetime)
     RangeF initial_size{0.1f, 0.2f};
+    float  end_size_scale{1.0f};                // multiplier at normalized age 1
+    float  fade_in_fraction{0.0f};              // normalized lifetime [0, 0.95]
     Color  color_start{Color::white()};
     Color  color_end{Color::white()};
     RangeF opacity_start{1.0f, 1.0f};
@@ -86,6 +90,8 @@ struct EmitterResourceDesc {
     BillboardMode  billboard_mode{BillboardMode::CameraFacing};
     ParticleBlend  blend_mode{ParticleBlend::Additive};
     std::uint32_t  render_layer{0};
+    ParticleAppearance appearance{ParticleAppearance::SoftDisc};
+    float          aspect_ratio{1.0f};           // billboard width / height
 
     // Time domain and seed
     ParticleTimeDomain time_domain{ParticleTimeDomain::Fixed};
@@ -113,6 +119,10 @@ struct EmitterRenderData {
     ParticleBlend              blend_mode{ParticleBlend::Additive};
     std::uint32_t              render_layer{0};
     Mat4                       world_transform{Mat4::identity()};
+    ParticleAppearance         appearance{ParticleAppearance::SoftDisc};
+    float                      aspect_ratio{1.0f};
+    std::uint32_t              atlas_cols{1};
+    std::uint32_t              atlas_rows{1};
     bool                       soft_depth{false};
 };
 

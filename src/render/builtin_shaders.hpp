@@ -341,8 +341,10 @@ uniform mat4  u_view;
 uniform mat4  u_proj;
 uniform float u_atlas_inv_cols;
 uniform float u_atlas_inv_rows;
+uniform float u_aspect_ratio;
 
 out vec2  v_uv;
+out vec2  v_local_uv;
 out vec4  v_color;
 out float v_opacity;
 
@@ -350,7 +352,9 @@ void main() {
     float c     = cos(a_rotation);
     float s     = sin(a_rotation);
     vec2  rot   = vec2(c * a_quad.x - s * a_quad.y,
-                       s * a_quad.x + c * a_quad.y) * a_size;
+                       s * a_quad.x + c * a_quad.y);
+    rot.x      *= u_aspect_ratio;
+    rot        *= a_size;
     vec4  vpos  = u_view * vec4(a_world_pos, 1.0);
     vpos.xy    += rot;
     gl_Position = u_proj * vpos;
@@ -360,6 +364,7 @@ void main() {
     uint  col    = a_atlas_frame - row * cols;
     vec2  origin = vec2(float(col) * u_atlas_inv_cols, float(row) * u_atlas_inv_rows);
     v_uv         = origin + (a_quad + 0.5) * vec2(u_atlas_inv_cols, u_atlas_inv_rows);
+    v_local_uv   = a_quad + 0.5;
     v_color      = a_color;
     v_opacity    = a_opacity;
 }
@@ -367,11 +372,59 @@ void main() {
 
 inline constexpr const char* k_particle_frag = R"glsl(
 in vec2  v_uv;
+in vec2  v_local_uv;
 in vec4  v_color;
 in float v_opacity;
 uniform sampler2D u_atlas;
+uniform int u_appearance;
+uniform int u_premultiplied;
+uniform int u_masked;
 out vec4 frag_color;
-void main() { frag_color = texture(u_atlas, v_uv) * v_color * vec4(1.0, 1.0, 1.0, v_opacity); }
+
+float particle_hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+
+float particle_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(particle_hash(i), particle_hash(i + vec2(1.0, 0.0)), u.x),
+               mix(particle_hash(i + vec2(0.0, 1.0)),
+                   particle_hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+
+float particle_shape_mask(vec2 uv) {
+    vec2 p = uv * 2.0 - 1.0;
+    float radial = 1.0 - smoothstep(0.48, 1.0, length(p));
+
+    // 0=SoftDisc, 1=Flame, 2=Smoke, 3=Textured.
+    if (u_appearance == 1) {
+        float y = clamp(uv.y, 0.0, 1.0);
+        float width = mix(0.82, 0.16, smoothstep(0.0, 1.0, y));
+        vec2 flame_p = vec2(p.x / max(width, 0.01), (p.y + 0.18) * 0.82);
+        float body = 1.0 - smoothstep(0.72, 1.02, length(flame_p));
+        float lick = mix(0.78, 1.12, particle_noise(uv * vec2(4.0, 3.0)));
+        return clamp(body * lick * smoothstep(0.0, 0.08, y), 0.0, 1.0);
+    }
+    if (u_appearance == 2) {
+        float coarse = particle_noise(uv * 3.2 + vec2(2.7, 5.1));
+        float fine = particle_noise(uv * 7.3 + vec2(9.2, 1.4));
+        float cloud = mix(0.70, 1.15, 0.72 * coarse + 0.28 * fine);
+        return clamp(radial * cloud, 0.0, 1.0);
+    }
+    if (u_appearance == 3) { return 1.0; }
+    return radial;
+}
+
+void main() {
+    vec4 texel = texture(u_atlas, v_uv);
+    float alpha = texel.a * v_color.a * v_opacity * particle_shape_mask(v_local_uv);
+    if (u_masked != 0 && alpha < 0.5) { discard; }
+    vec3 rgb = texel.rgb * v_color.rgb;
+    if (u_premultiplied != 0) { rgb *= alpha; }
+    frag_color = vec4(rgb, alpha);
+}
 )glsl";
 
 // ---- Full-screen triangle (shared post-processing vertex) ---

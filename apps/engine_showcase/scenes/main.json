@@ -1,0 +1,54 @@
+{
+  "version": "1",
+
+  "camera": {
+    "target":    [0.0, 1.0, 0.0],
+    "distance":  20.0,
+    "azimuth":   0.5,
+    "elevation": 0.35
+  },
+
+  "lights": {
+    "directional": {
+      "direction": [-0.5, -1.0, -0.7],
+      "color":     [1.0, 1.0, 1.0],
+      "intensity":  2.2
+    },
+    "ambient": {
+      "color":     [0.4, 0.5, 0.7],
+      "intensity":  0.25
+    }
+  },
+
+  "assets": {
+    "environment": "../assets/scene.glb",
+    "hero":        "/Users/andrii.zaikin/src/MyModels/MyPrototypes3D/Mixamo_Ninja_Animated.glb"
+  },
+
+  "paths": [
+    {
+      "name":      "HeroPath",
+      "file":      "../assets/scene_paths.json",
+      "attribute": "HeroPath"
+    }
+  ],
+
+  "entities": [
+    {
+      "name": "World",
+      "mesh": "environment"
+    },
+    {
+      "name":             "Hero",
+      "mesh":             "hero",
+      "player_controlled": true,
+      "animation":        { "clip": 1, "loop": true, "autoplay": false },
+      "path_follower": {
+        "path":     "HeroPath",
+        "speed":    5.0,
+        "loop":     "loop",
+        "autoplay": false
+      }
+    }
+  ]
+}

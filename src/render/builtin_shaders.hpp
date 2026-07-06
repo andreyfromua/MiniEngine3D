@@ -67,6 +67,23 @@ vec3 eval_pbr_direct(vec3 base_color, float metallic, float roughness,
     vec3  kd     = (vec3(1.0) - F) * (1.0 - metallic);
     return (kd * base_color / 3.14159265358979 + spec) * light_color * (light_intensity * NdotL);
 }
+
+// Cheap value noise for animated torch-light flicker.
+float mgl3d_hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 345.45));
+    p += dot(p, p + 34.345);
+    return fract(p.x * p.y);
+}
+float mgl3d_vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = mgl3d_hash21(i);
+    float b = mgl3d_hash21(i + vec2(1.0, 0.0));
+    float c = mgl3d_hash21(i + vec2(0.0, 1.0));
+    float d = mgl3d_hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
 )glsl";
 
 inline constexpr const char* k_shadow_glsl = R"glsl(
@@ -154,6 +171,19 @@ uniform float u_light_intensity;
 uniform vec3  u_ambient_color;
 uniform float u_ambient_intensity;
 
+// Spot lights (KHR_lights_punctual). u_spot_count == 0 disables them.
+#define MGL3D_MAX_SPOTS 8
+uniform int   u_spot_count;
+uniform vec3  u_spot_pos[MGL3D_MAX_SPOTS];
+uniform vec3  u_spot_dir[MGL3D_MAX_SPOTS];       // normalized cone axes
+uniform vec3  u_spot_color[MGL3D_MAX_SPOTS];
+uniform float u_spot_intensity[MGL3D_MAX_SPOTS];
+uniform float u_spot_range[MGL3D_MAX_SPOTS];     // 0 = infinite
+uniform float u_spot_cos_inner[MGL3D_MAX_SPOTS]; // cos(inner half-angle)
+uniform float u_spot_cos_outer[MGL3D_MAX_SPOTS]; // cos(outer half-angle)
+uniform float u_time;          // seconds, drives animated effects
+uniform float u_spot_flicker;  // torch flicker strength on spots (0 = steady)
+
 uniform vec4  u_base_color_factor;
 uniform float u_metallic_factor;
 uniform float u_roughness_factor;
@@ -226,6 +256,65 @@ void main() {
     shadow_factor = sample_shadow_pcf(u_shadow_map, sc, bias);
 #endif
     color *= shadow_factor;
+
+    // ---- Spot lights (punctual), with optional torch-fire flicker ----
+    for (int i = 0; i < u_spot_count; ++i) {
+        if (u_spot_intensity[i] <= 0.0) { continue; }
+        vec3  to_light = u_spot_pos[i] - v_world_pos;
+        float dist     = length(to_light);
+        vec3  Ls       = to_light / max(dist, 0.0001);
+
+        // Per-light intensity flicker — an organic flame pulse (2 noise octaves
+        // at flame rates), seeded per light so the torches flicker out of sync.
+        float flick = 1.0;
+        if (u_spot_flicker > 0.0) {
+            float seed = float(i) * 17.0;
+            float f = 0.91
+                    + 0.055 * mgl3d_vnoise(vec2(u_time * 10.5 + seed, seed))
+                    + 0.035 * mgl3d_vnoise(vec2(u_time * 22.5 + seed * 2.0, 1.7));
+            flick = mix(1.0, f, u_spot_flicker);
+        }
+
+        // Cone falloff: angle between the cone axis and light->fragment.
+        // A cos_outer of -1 (outer cone == 180 deg) marks an omnidirectional
+        // point light, so the cone term collapses to 1.0.
+        float cone = 1.0;
+        if (u_spot_cos_outer[i] > -0.9999) {
+            vec3  axis  = normalize(u_spot_dir[i]);
+            float cos_a = dot(axis, -Ls);
+            float outer = u_spot_cos_outer[i];
+            float inner = u_spot_cos_inner[i];
+            if (u_spot_flicker > 0.0) {
+                // Sample flame noise in the plane perpendicular to the cone axis
+                // and flow it over time, then shift the cone edge by it — so the
+                // lit outline ripples and "dances" like firelight on the walls.
+                vec3 ref = abs(axis.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                vec3 tx  = normalize(cross(ref, axis));
+                vec3 ty  = cross(axis, tx);
+                vec3 dw  = -Ls;
+                vec2 uv  = vec2(dot(dw, tx), dot(dw, ty)) * 7.0;
+                float n  = mgl3d_vnoise(uv + vec2(0.0, -u_time * 3.75))
+                         + 0.5 * mgl3d_vnoise(uv * 2.0 + vec2(u_time * 2.85, -u_time * 4.95));
+                float edge = ((n / 1.5) - 0.5) * 0.02 * u_spot_flicker;
+                outer += edge;
+                inner += edge;
+            }
+            cone = clamp((cos_a - outer) / max(inner - outer, 0.0001), 0.0, 1.0);
+            cone *= cone;   // soften the edge
+        }
+
+        // Inverse-square distance attenuation with optional range cutoff.
+        float atten = 1.0 / max(dist * dist, 0.0001);
+        if (u_spot_range[i] > 0.0) {
+            float rf = clamp(1.0 - pow(dist / u_spot_range[i], 4.0), 0.0, 1.0);
+            atten  *= rf * rf;
+        }
+        float scale = u_spot_intensity[i] * cone * atten * flick;
+        if (scale > 0.0) {
+            color += eval_pbr_direct(base.rgb, metallic, roughness,
+                                     N, V, Ls, u_spot_color[i], scale);
+        }
+    }
 
     float ao = 1.0;
 #ifdef WITH_OCCLUSION_TEX

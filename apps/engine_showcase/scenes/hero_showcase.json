@@ -1,0 +1,36 @@
+{
+  "version": "1",
+
+  "camera": {
+    "target":    [0.0, 1.0, 0.0],
+    "distance":  5.0,
+    "azimuth":   0.5,
+    "elevation": 0.30
+  },
+
+  "lights": {
+    "directional": {
+      "direction": [-0.5, -1.0, -0.7],
+      "color":     [1.0, 1.0, 1.0],
+      "intensity":  2.2
+    },
+    "ambient": {
+      "color":     [0.5, 0.6, 0.8],
+      "intensity":  0.35
+    }
+  },
+
+  "assets": {
+    "hero": "/Users/andrii.zaikin/src/MyModels/MyPrototypes3D/Mixamo_Ninja_Animated.glb"
+  },
+
+  "entities": [
+    {
+      "name":              "Hero",
+      "mesh":              "hero",
+      "player_controlled": true,
+      "transform":         { "position": [0.0, 0.0, 0.0] },
+      "animation":         { "clip": 1, "loop": true, "autoplay": false }
+    }
+  ]
+}

@@ -418,6 +418,21 @@ struct AmbientLight {
     float intensity{0.1f};
 };
 
+// Maximum number of simultaneous spot lights the standard shader supports.
+inline constexpr std::uint32_t kMaxSpotLights = 8;
+
+// Punctual spot light (KHR_lights_punctual). Shaded in the full-PBR path with
+// cone falloff and inverse-square distance attenuation. intensity == 0 disables.
+struct SpotLight {
+    Vec3  position{0.0f, 0.0f, 0.0f};    // world-space
+    Vec3  direction{0.0f, -1.0f, 0.0f};  // world-space cone axis (light travel dir)
+    Color color{Color::white()};
+    float intensity{0.0f};               // 0 = disabled
+    float range{0.0f};                   // 0 = infinite (no distance cutoff)
+    float inner_cone{0.0f};              // radians, half-angle from the axis
+    float outer_cone{0.7854f};           // radians, half-angle from the axis
+};
+
 // ============================================================
 // Post-processing profiles (E5f)
 // ============================================================
@@ -709,8 +724,18 @@ public:
     // -- Lighting (E5f) --------------------------------------
     void set_directional_light(const DirectionalLight& light) noexcept;
     void set_ambient_light(const AmbientLight& light) noexcept;
+    // Replace the whole spot-light set (clamped to kMaxSpotLights). The single
+    // overload is a convenience that installs exactly one spot light.
+    void set_spot_light(const SpotLight& light) noexcept;
+    void set_spot_lights(const std::vector<SpotLight>& lights) noexcept;
     [[nodiscard]] DirectionalLight directional_light() const noexcept;
     [[nodiscard]] AmbientLight     ambient_light()     const noexcept;
+    [[nodiscard]] std::uint32_t    spot_light_count()  const noexcept;
+    // Animated-effect inputs. set_time drives shader time (seconds);
+    // set_spot_flicker controls the torch-fire flicker on spot lights
+    // (0 = steady, 1 = full flame flicker).
+    void set_time(float seconds) noexcept;
+    void set_spot_flicker(float strength) noexcept;
 
     // -- Post-processing profiles (E5f) ----------------------
     // Profile ids match RenderViewDesc::post_profile (0–7).

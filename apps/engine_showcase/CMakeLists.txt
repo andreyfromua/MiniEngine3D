@@ -1,4 +1,4 @@
-add_executable(engine_showcase main.cpp)
+add_executable(engine_showcase main.cpp scene_loader.cpp)
 target_link_libraries(engine_showcase PRIVATE MGL3D::mgl3d)
 target_compile_features(engine_showcase PRIVATE cxx_std_20)
 mgl3d_enable_strict_warnings(engine_showcase)

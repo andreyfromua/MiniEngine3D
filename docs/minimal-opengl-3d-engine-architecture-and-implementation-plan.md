@@ -704,6 +704,430 @@ Exit gates:
 
 ---
 
+### E6 Extension 3 — Scene File Loading, Hero Path Import, and Debug Path Visualization
+
+**Status:** Implemented.
+
+This extension loads a fully-authored environment scene from a GLB file and an independently-exported Bezier path from a JSON sidecar file. Both assets are integrated into the `SceneSystem`, and the path can be toggled on/off as a debug overlay using `RenderSystem::submit_debug_line()`.
+
+#### Goals
+
+| Goal | Description |
+|------|-------------|
+| **Scene geometry** | Load `scripts/scene.glb` as the static environment, register all nodes in `SceneSystem`, and submit primitives each frame alongside the hero model. |
+| **Hero path** | Parse `scripts/scene_paths.json`, find the `"HeroPath"` cubic Bezier spline, convert from Blender world-space coordinates to engine space, and register with `PathSystem` as `PathType::CubicBezier`. |
+| **Coordinate conversion** | Blender exports use +Y forward, +Z up. The engine uses +Y up, +Z toward viewer. Conversion: `engine = Vec3{b.x, b.z, -b.y}` applied to every anchor and handle position. |
+| **Bezier point layout** | `PathDesc::points` for `PathType::CubicBezier` uses an interleaved layout: for N closed anchors, 3N `PathPoint` entries in the order `[A₀, R₀, L₁, A₁, R₁, L₂, … Aₙ₋₁, Rₙ₋₁, L₀]` where A=anchor (`co`), R=right handle (`handle_right`), L=left handle of the *next* anchor (`handle_left`). |
+| **Debug visualization** | When `show_path_debug_` is true, tessellate the path into 128 segments via `PathSystem::sample_by_distance()` and draw each segment with `RenderSystem::submit_debug_line()` in yellow. Tangent tick marks are drawn in cyan at every 8th sample. |
+| **UI control** | F6 key toggles path debug visualization. The Diagnostics panel exposes a checkbox for the same toggle and shows path status. |
+
+#### Data source: `scripts/scene_paths.json`
+
+The file is a custom Blender Python export. The `"HeroPath"` entry has a single `BEZIER` spline with 4 anchor points (`co`, `handle_left`, `handle_right`), all stored in Blender **world space** (the `matrix_world` entry is informational only — all coordinate values already incorporate the object's scale and position). The spline is closed (`"closed": true`).
+
+For 4 anchor points, the resulting `PathDesc::points` vector has 12 entries (4 × 3), and `closed = true` is set on the descriptor.
+
+#### JSON parsing
+
+No JSON library dependency is added. A minimal local scanner (`json_skip_ws`, `json_find_key`, `json_read_vec3`) scans the file as text using `std::strstr` and `std::strtof`. The scanner is sufficient for the fixed, machine-generated structure produced by the Blender export script.
+
+#### Scene node integration
+
+Scene nodes from `scene.glb` are registered with `SceneSystem` identically to the hero model nodes (see E6 Extension 2): each `ModelNode` becomes an `EntityHandle`, parent–child links mirror the glTF hierarchy, and `LocalTransform` is set from `ModelNode::translation/rotation/scale`. A parallel `scene_node_entities_` vector stores the mapping from node index to `EntityHandle`.
+
+Each frame, scene primitives are submitted to `RenderSystem::build_view()` alongside hero model primitives, using the node's current world transform from `SceneSystem`.
+
+#### Implementation Tasks
+
+- [x] **Add `load_scene_glb()` method** (`apps/engine_showcase/main.cpp`): read `scripts/scene.glb` into bytes, call `AssetSystem::load_model_from_bytes()`, register scene nodes in `SceneSystem`, populate `scene_node_entities_`.
+- [x] **Add `load_hero_path()` method** (`apps/engine_showcase/main.cpp`): read `scripts/scene_paths.json`, scan for `"HeroPath"`, extract 4 Bezier anchors with handles, convert coordinates, build `PathDesc{CubicBezier, closed=true, 12 points}`, call `PathSystem::register_path()`.
+- [x] **Add `draw_path_debug()` method** (`apps/engine_showcase/main.cpp`): if `show_path_debug_` and path valid, sample 128 points via `PathSystem::sample_by_distance()` and emit debug lines; add cyan tangent ticks every 8th sample.
+- [x] **Submit scene geometry each frame** (`on_frame()`): after hero model submissions, iterate `scene.glb` primitives and push `RenderSubmission` with world transform from `scene_node_entities_`.
+- [x] **Call `draw_path_debug()` each frame** (`on_frame()`): after `bridge_particles()`, before `build_view()`.
+- [x] **Wire F6 key toggle** (`on_fixed_update()`): `show_path_debug_ = !show_path_debug_`.
+- [x] **Add path controls to Diagnostics panel** (`imgui_diagnostic_panel()`): checkbox for `show_path_debug_`, scene load status, path length readout.
+- [x] **Cleanup on shutdown** (`on_shutdown()`): destroy `scene_node_entities_` root entities with `DestroyPolicy::DestroyChildren`, release `scene_handle_` and `hero_path_`.
+
+Exit gates:
+
+- [ ] `scripts/scene.glb` geometry is visible as environment geometry at correct world positions.
+- [ ] `scripts/scene_paths.json` "HeroPath" is parsed and registered without errors; `PathSystem::path_length()` returns a plausible value (>> 0).
+- [ ] F6 toggles a yellow debug path overlay visible in the 3D view that traces the closed loop at ~35 m height in engine space.
+- [ ] Disabling path debug (F6 again) removes all debug lines within one frame.
+- [ ] Shutdown releases all scene entities and the path handle cleanly (no assertions in debug builds).
+
+---
+
+### E6 Extension 4 — Data-Driven Scene Manifest and SceneLoader
+
+**Status:** Complete. ✅
+
+This extension replaces all hardcoded asset paths and CLI-per-asset arguments with a **single JSON scene manifest** that is the sole loading entry point for a complete scene. The design mirrors the structure used by major engines (Unity `.unity`, Godot `.tscn`, Unreal `.umap`, glTF 2.0 itself) in simplified form: one text file describes every asset, entity, light, camera, and path in the scene. Application code needs to know only one file path — everything else is data.
+
+#### Placement: showcase application, not the engine
+
+`SceneLoader` and `SceneManager` live in `apps/engine_showcase/`, not in the `mgl3d` library. The distinction is:
+
+- **Engine** = primitives: `AssetSystem::load_model_from_bytes()`, `SceneSystem::create_entity()`, `PathSystem::register_path()`, `AnimatorSystem::create_animator()`.
+- **`SceneLoader`** = orchestration: calls those primitives in sequence, driven by a JSON file.
+
+Baking a specific file format into the engine would force every consumer of `mgl3d` to use JSON manifests. A racing game, a binary-streamed open world, and a procedural game all have different scene representations. The engine provides the building blocks; the application decides how to assemble them.
+
+The parallel with existing code is direct: `SceneSystem` is engine, `load_model()` in `main.cpp` is showcase. `PathSystem` is engine, `load_hero_path()` is showcase. `SceneLoader` belongs in the same column.
+
+**Future promotion path (post-E8):** Once the engine reaches release quality, `SceneLoader` and `SceneManager` could be extracted into an optional companion package (`mgl3d_scene`) that ships alongside the core library but is not part of it — the same pattern Bullet Physics uses for `btBulletWorldImporter`. This keeps the core lean while giving consumers a ready-made loader they can adopt or ignore.
+
+#### Motivation
+
+Prior extensions hardcode `"scripts/scene.glb"` and `"scripts/scene_paths.json"` directly in `main.cpp`, and the hero model is passed via a `--model` CLI argument. Adding a second enemy model, a second path, or swapping the environment requires a recompile. A scene manifest breaks this coupling: source code configures *how* to load scenes; data files configure *what* to load.
+
+#### File Layout
+
+```
+game.cfg                  ← startup config: points to the active scene manifest
+scenes/
+  main.json               ← scene manifest (the only file the app opens directly)
+assets/
+  scene.glb               ← environment geometry
+  hero.glb                ← hero character
+  enemy.glb               ← enemy character
+  scene_paths.json        ← Bezier path data (existing format)
+```
+
+`game.cfg` is a minimal key-value file (or JSON) whose only required field is `startup_scene`. The app reads `game.cfg` on startup, loads the named manifest, and never references individual asset paths in C++.
+
+```ini
+# game.cfg
+startup_scene = scenes/main.json
+```
+
+#### Manifest Schema (`scenes/main.json`)
+
+```jsonc
+{
+  "version": "1",
+
+  // Named asset registry. Entities reference assets by name, not path.
+  // Engine deduplicates: loading the same name twice returns the same handle.
+  "assets": {
+    "environment": "assets/scene.glb",
+    "hero":        "assets/hero.glb",
+    "enemy":       "assets/enemy.glb"
+  },
+
+  // Initial camera state.
+  "camera": {
+    "target":   [0.0, 0.0, 0.0],
+    "distance": 20.0,
+    "azimuth":  0.0,
+    "elevation": 0.5
+  },
+
+  // Scene lighting (maps directly to RenderSystem API).
+  "lights": {
+    "directional": {
+      "direction": [-0.5, -1.0, -0.7],
+      "color":     [1.0, 1.0, 1.0],
+      "intensity":  2.2
+    },
+    "ambient": {
+      "color":     [0.4, 0.5, 0.7],
+      "intensity":  0.25
+    }
+  },
+
+  // Named paths. Entities reference paths by name.
+  // Each path delegates parsing to the existing scene_paths.json scanner.
+  "paths": [
+    { "name": "HeroPath",    "file": "assets/scene_paths.json", "attribute": "HeroPath" },
+    { "name": "EnemyPatrol", "file": "assets/scene_paths.json", "attribute": "EnemyPatrol" }
+  ],
+
+  // Entities: each becomes one or more SceneSystem entities.
+  // Optional sub-objects add behaviour; absent means that component is not created.
+  "entities": [
+    {
+      "name": "World",
+      "mesh": "environment"
+      // no transform → identity; no animation; no path_follower
+    },
+    {
+      "name": "Hero",
+      "mesh": "hero",
+      "transform": { "position": [0.0, 0.0, 0.0] },
+      "animation":     { "clip": 0, "loop": true, "autoplay": true },
+      "path_follower": { "path": "HeroPath", "speed": 5.0, "loop": "loop" }
+    },
+    {
+      "name": "Enemy_01",
+      "mesh": "enemy",
+      "transform": { "position": [10.0, 0.0, 5.0] },
+      "animation":     { "clip": 0, "loop": true, "autoplay": true },
+      "path_follower": { "path": "EnemyPatrol", "speed": 3.0, "loop": "loop" }
+    }
+  ]
+}
+```
+
+#### Key Design Decisions
+
+| Decision | Rationale |
+|----------|-----------|
+| **Named asset registry** | Entities reference assets by name, not path. Swapping the hero model is one line in the manifest. The engine can deduplicate when two entities reference the same name. |
+| **`paths` section separate from `entities`** | Path loading involves a different file format and registration API. Keeping paths as first-class named resources lets multiple entities share one path and lets the format of path source files evolve independently. |
+| **Component-flavored entity sub-objects** | `animation` and `path_follower` are optional JSON sub-objects. An entity without `path_follower` gets no `FollowerHandle`. This pattern scales toward a real ECS component model without requiring one now. |
+| **`version` field** | Allows `SceneLoader` to reject or adapt manifests from a different era without silent corruption. |
+| **`game.cfg` indirection** | The app hardcodes only the config file name (`game.cfg`), never a scene path. CLI `--scene` overrides the config value for test runs and tooling. |
+| **JSON, not TOML/YAML/binary** | Consistent with `scene_paths.json`. No new parser dependency. Human-editable. Compatible with Blender export scripts. |
+
+#### `SceneLoader` API (showcase-internal, `apps/engine_showcase/scene_loader.hpp`)
+
+```cpp
+struct SceneManifest {
+    std::string                                        startup_camera; // from manifest
+    std::unordered_map<std::string, ModelHandle>       assets;         // name → handle
+    std::unordered_map<std::string, PathHandle>        paths;          // name → handle
+    std::vector<EntityHandle>                          root_entities;  // all scene roots
+    std::vector<AnimatorHandle>                        animators;      // one per animated entity
+    std::vector<FollowerHandle>                        followers;      // one per path_follower entity
+    // Camera and light values parsed from manifest:
+    OrbitCamera                                        camera;
+    DirectionalLight                                   dir_light;
+    AmbientLight                                       amb_light;
+};
+
+class SceneLoader {
+public:
+    // Parse and load the manifest at `manifest_path`.
+    // Returns filled SceneManifest on success; empty + stderr on failure.
+    // All paths in the manifest are resolved relative to the manifest's directory.
+    SceneManifest load(const std::string& manifest_path, EngineServices& services);
+
+    // Release all handles acquired during load().
+    void unload(SceneManifest& manifest, EngineServices& services);
+};
+```
+
+#### Loading Order
+
+The `SceneLoader::load()` sequence is deterministic:
+
+1. Read and parse `game.cfg` → resolve manifest path (or accept `--scene` CLI override).
+2. Parse manifest JSON, validate `"version"`.
+3. For each `"assets"` entry: `AssetSystem::load_model_from_bytes()` → store in `assets` map.
+4. For each `"paths"` entry: load the referenced file, run path attribute scanner, `PathSystem::register_path()` → store in `paths` map.
+5. Apply `"lights"` → `RenderSystem::set_directional_light()` / `set_ambient_light()`.
+6. Apply `"camera"` → populate `OrbitCamera` fields.
+7. For each entity in `"entities"`:
+   a. Load asset (already in map from step 3).
+   b. Create `SceneSystem` nodes from `ModelNode` list; set hierarchy and `LocalTransform`.
+   c. Apply entity `"transform"` to the root node.
+   d. If `"animation"`: create `AnimatorHandle`, register clips, autoplay if requested.
+   e. If `"path_follower"`: look up named path from `paths` map, `PathSystem::create_follower()`.
+8. Return `SceneManifest`.
+
+#### CLI change
+
+The `--model` argument is removed. Two arguments replace it:
+
+| Argument | Effect |
+|----------|--------|
+| *(none)* | Load `game.cfg` → startup scene |
+| `--scene <manifest.json>` | Override startup scene (for tools and CI) |
+
+#### Out of scope for this extension (deferred)
+
+- Async/streaming asset loading
+- Scene composition (loading one manifest from inside another)
+- Prefabs / entity archetypes
+- Particle effect placement in manifest
+- Audio source placement
+- Physics collider definitions
+- LOD group configuration
+- Hot-reload on manifest change
+
+#### Implementation Tasks
+
+- [x] **Add `game.cfg` reader** (`apps/engine_showcase/`): parse `startup_scene` key; accept `--scene` CLI override; pass resolved manifest path to `SceneLoader`.
+- [x] **Implement `SceneLoader::load()`** (`apps/engine_showcase/scene_loader.cpp`): JSON manifest parser using the existing minimal text-scanner pattern; covers `assets`, `lights`, `camera`, `paths`, and `entities` sections.
+- [x] **Implement `SceneLoader::unload()`**: release all `ModelHandle`, `PathHandle`, `AnimatorHandle`, `FollowerHandle` and destroy all `EntityHandle` groups.
+- [x] **Port `load_model()` and `load_scene_glb()` into `SceneLoader`** (`apps/engine_showcase/main.cpp`): remove the two bespoke load methods; replace with a single `SceneLoader::load()` call.
+- [x] **Remove `--model` CLI argument**; add `--scene`.
+- [x] **Update `on_initialize()`** to call `SceneLoader::load()` and apply the returned camera and light values.
+- [x] **Update `on_frame()`** to iterate `SceneManifest::entities` for render submissions.
+- [x] **Update `on_shutdown()`** to call `SceneLoader::unload()` instead of per-handle cleanup.
+- [x] **Write `scenes/main.json`** exercising all manifest features (environment mesh + path follower).
+- [x] **Write `game.cfg`** pointing at `scenes/main.json`.
+
+Exit gates:
+
+- [x] Running the showcase with no arguments loads `game.cfg` and displays the full scene.
+- [x] Running with `--scene scenes/alt.json` loads a different scene without recompiling.
+- [x] Changing an asset path in the manifest and restarting displays the new content without any source code change.
+- [x] `SceneLoader::unload()` releases all handles cleanly; a subsequent `load()` of the same manifest succeeds (round-trip).
+- [x] The `--model` CLI argument is gone from the help text and the code.
+
+---
+
+### E6 Extension 5 — Multi-Scene Registry and SceneManager
+
+**Status:** Not accepted.
+
+**Placement:** showcase application (`apps/engine_showcase/`), same rationale as E6 Extension 4. `SceneManager` is pure orchestration above `SceneLoader`; no engine API changes are required.
+
+#### Problem
+
+E6 Extension 4 establishes that a scene manifest is the single loading entry point, but it assumes exactly one scene exists. Real applications have multiple scenes — a main menu, several levels, a cutscene, a loading screen — and need to switch between them cleanly at runtime. The `SceneLoader` pair (`load` / `unload`) is the right low-level primitive, but there is nothing above it that:
+
+1. **knows what scenes exist** without the application enumerating paths in C++ or passing them as CLI arguments;
+2. **switches scenes atomically** — unloading the current scene, releasing its handles, then loading the new one, in the correct order;
+3. **keeps persistent content alive** across scene switches (global audio state, a HUD entity, a game-state object that must not be destroyed when the level changes);
+4. **enables linear progression** without the application hard-coding scene order — a level manifest can declare its own successor.
+
+Without these capabilities, adding a second level requires either recompiling or layering ad-hoc logic on top of the single-manifest loader.
+
+#### Proposed Solution
+
+Two changes to the data layer plus one new class in the application layer.
+
+---
+
+**1. `game.cfg` becomes a scene registry**
+
+`game.cfg` is promoted from a single-value file to a structured registry. It lists every named scene by name → manifest path, names the startup scene, and optionally names a *persistent* scene that is loaded once at startup and never unloaded on a scene switch.
+
+```json
+{
+  "startup":    "main_menu",
+  "persistent": "global",
+  "scenes": {
+    "main_menu": "scenes/main_menu.json",
+    "level_01":  "scenes/level_01.json",
+    "level_02":  "scenes/level_02.json",
+    "global":    "scenes/global.json"
+  }
+}
+```
+
+`"persistent"` is optional. When present, the named scene is loaded once alongside the startup scene and its entities, lights, and paths survive every subsequent `switch_to()` call. This covers the common layered pattern used by major engines: a *persistent master scene* (global UI, audio manager, game-state entity) plus a *transient level scene* that swaps.
+
+---
+
+**2. Scene manifests gain a `next_scene` field**
+
+Any manifest may declare its linear successor:
+
+```json
+{
+  "version": "1",
+  "next_scene": "level_02",
+  ...
+}
+```
+
+The application calls `SceneManager::load_next()` when the level-end condition is met. The manager looks up `next_scene` from the currently-loaded manifest and calls `switch_to()`. No scene order is encoded in C++.
+
+---
+
+**3. `SceneManager` — thin coordinator above `SceneLoader`**
+
+`SceneManager` owns the registry, the active `SceneManifest`, and (optionally) the persistent `SceneManifest`. It exposes three operations:
+
+```cpp
+class SceneManager {
+public:
+    // Parse game.cfg; load persistent scene (if any) + startup scene.
+    Status startup(const std::string& config_path, EngineServices& services);
+
+    // Unload the current transient scene, load the named one.
+    // The persistent scene is untouched.
+    Status switch_to(const std::string& scene_name, EngineServices& services);
+
+    // Convenience: switch_to(current_manifest.next_scene).
+    // Returns error if no next_scene is declared.
+    Status load_next(EngineServices& services);
+
+    // Release everything (persistent + transient). Called from on_shutdown().
+    void shutdown(EngineServices& services);
+
+    // Read-only access for on_frame() and on_imgui().
+    const SceneManifest& current() const;
+    const std::string&   current_name() const;
+    bool                 has_next() const;
+
+private:
+    std::unordered_map<std::string, std::string> registry_;   // name → manifest path
+    std::string                                  current_name_;
+    SceneManifest                                current_;
+    SceneManifest                                persistent_;
+    bool                                         has_persistent_{false};
+    SceneLoader                                  loader_;
+};
+```
+
+`switch_to()` sequence:
+
+```
+1. loader_.unload(current_, services)
+2. current_ = loader_.load(registry_[name], services)
+3. current_name_ = name
+   (persistent_ is never touched)
+```
+
+---
+
+**Optional: fade transition**
+
+Because the engine already has `PostProcessingProfile::exposure`, a one-frame crossfade is trivial:
+
+```
+switch_to() {
+  fade exposure → 0 over N fixed-update ticks
+  unload / load
+  fade exposure → 1 over N fixed-update ticks
+}
+```
+
+This is not required for the milestone exit gates but is a one-method extension of `SceneManager`.
+
+---
+
+**Out of scope for this extension (deferred)**
+
+- Async / streaming scene loading (requires E7 fetch infrastructure)
+- Scene tiling / proximity-based zone loading for open worlds
+- Multiple simultaneous additive transient scenes
+- Scene-to-scene parameter passing (e.g., spawn point selection)
+- Scripted triggers that call `switch_to()` from inside the manifest
+
+#### Relationship to E6 Extension 4
+
+E6 Extension 4 must be implemented first. Extension 5 builds entirely on top of `SceneLoader` and `SceneManifest`; the manifest format is unchanged except for the optional `"next_scene"` field. The only source-level changes are:
+
+- `game.cfg` parsing is extended (registry instead of single path).
+- `main.cpp` replaces its `SceneLoader` call sites with `SceneManager`.
+- `SceneManager` is a new file (~150 LOC).
+
+#### Implementation Tasks
+
+- [ ] **Extend `game.cfg` parser** to read the `scenes` registry map, `startup`, and optional `persistent` keys.
+- [ ] **Add `next_scene` field** to manifest parser in `SceneLoader`; store it in `SceneManifest`.
+- [ ] **Implement `SceneManager`** (`apps/engine_showcase/scene_manager.hpp/.cpp`): `startup()`, `switch_to()`, `load_next()`, `shutdown()`, accessors.
+- [ ] **Replace direct `SceneLoader` calls in `main.cpp`** with `SceneManager`; `on_initialize` calls `startup()`, `on_shutdown` calls `shutdown()`.
+- [ ] **Wire `load_next()`** to a key or ImGui button in the showcase for testing.
+- [ ] **Write at least two scene manifests** (`level_01.json` with `next_scene: "level_02"`, `level_02.json`) and a `global.json` for the persistent scene.
+- [ ] **Update `game.cfg`** to use the full registry format.
+
+Exit gates:
+
+- [ ] Pressing the "next scene" key in the showcase transitions from `level_01` to `level_02`; all `level_01` entities are destroyed and `level_02` entities appear within the same frame.
+- [ ] The persistent scene entities (e.g., a HUD marker or ambient particle) remain visible and valid across the transition.
+- [ ] `switch_to("level_01")` after `switch_to("level_02")` works correctly — no double-free, no leaked handles.
+- [ ] Running with `--scene level_02` starts directly in level 2 (registry lookup, no hardcoded path).
+- [ ] `SceneManager::load_next()` on a manifest without `next_scene` returns an error status without crashing.
+
+---
+
 ### E7 — Browser Port Hardening
 
 - [ ] **Milestone accepted**

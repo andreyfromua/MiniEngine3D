@@ -188,6 +188,9 @@ struct RenderSystem::Impl {
     // E5f: lighting state
     DirectionalLight directional_light{};
     AmbientLight     ambient_light{};
+    std::vector<SpotLight> spot_lights{};
+    float            time_seconds{0.0f};
+    float            spot_flicker{1.0f};
 
     // Last view-projection matrix submitted via build_view(); identity until first call.
     Mat4 last_view_proj{Mat4::identity()};
@@ -225,6 +228,10 @@ struct RenderSystem::Impl {
     GLuint particle_quad_vbo{0};
     GLuint particle_inst_vbo{0};
     GLuint particle_white_tex{0};
+
+    // Debug line rendering (submit_debug_line → draw in draw_pending)
+    GLuint debug_line_vao{0};
+    GLuint debug_line_vbo{0};
     // Cached separate matrices for particle billboard uniforms
     Mat4 last_view_matrix{Mat4::identity()};
     Mat4 last_proj_matrix{Mat4::identity()};
@@ -1396,11 +1403,29 @@ void RenderSystem::set_directional_light(const DirectionalLight& light) noexcept
 void RenderSystem::set_ambient_light(const AmbientLight& light) noexcept {
     impl_->ambient_light = light;
 }
+void RenderSystem::set_spot_light(const SpotLight& light) noexcept {
+    impl_->spot_lights.assign(1, light);
+}
+void RenderSystem::set_spot_lights(const std::vector<SpotLight>& lights) noexcept {
+    impl_->spot_lights = lights;
+    if (impl_->spot_lights.size() > kMaxSpotLights) {
+        impl_->spot_lights.resize(kMaxSpotLights);
+    }
+}
 DirectionalLight RenderSystem::directional_light() const noexcept {
     return impl_->directional_light;
 }
 AmbientLight RenderSystem::ambient_light() const noexcept {
     return impl_->ambient_light;
+}
+std::uint32_t RenderSystem::spot_light_count() const noexcept {
+    return static_cast<std::uint32_t>(impl_->spot_lights.size());
+}
+void RenderSystem::set_time(float seconds) noexcept {
+    impl_->time_seconds = seconds;
+}
+void RenderSystem::set_spot_flicker(float strength) noexcept {
+    impl_->spot_flicker = strength;
 }
 
 // ============================================================
@@ -1772,7 +1797,8 @@ bool RenderSystem::has_pending_draws() const noexcept {
 
 void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
     if (!impl_->gl_ready_) { return; }
-    if (impl_->pending_draws.empty() && impl_->particle_batches_buf.empty()) { return; }
+    if (impl_->pending_draws.empty() && impl_->particle_batches_buf.empty()
+            && impl_->n_debug_lines == 0) { return; }
 
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
@@ -1886,6 +1912,9 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
                 if (loc >= 0) { glUniform3f(loc, 1.0f, 1.0f, 1.0f); }
                 loc = glGetUniformLocation(program, "u_ambient_intensity");
                 if (loc >= 0) { glUniform1f(loc, render_mode == 0 ? 1.0f : 0.3f); }
+                // Spot lights disabled in wireframe/solid preview modes.
+                loc = glGetUniformLocation(program, "u_spot_count");
+                if (loc >= 0) { glUniform1i(loc, 0); }
                 // Grey matte material — override any loaded material params.
                 loc = glGetUniformLocation(program, "u_base_color_factor");
                 if (loc >= 0) { glUniform4f(loc, 0.72f, 0.72f, 0.72f, 1.0f); }
@@ -1929,6 +1958,52 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
                     if (loc >= 0) { glUniform3f(loc, al.color.r, al.color.g, al.color.b); }
                     loc = glGetUniformLocation(program, "u_ambient_intensity");
                     if (loc >= 0) { glUniform1f(loc, al.intensity); }
+                }
+
+                // ---- Spot lights (full-PBR path only) ----
+                // Suppress in "textured" mode (2); shade only in full PBR (3).
+                const std::vector<SpotLight>& spots = impl_->spot_lights;
+                int spot_count = (render_mode == 3)
+                    ? static_cast<int>(std::min<std::size_t>(spots.size(), kMaxSpotLights))
+                    : 0;
+                loc = glGetUniformLocation(program, "u_spot_count");
+                if (loc >= 0) { glUniform1i(loc, spot_count); }
+                if (spot_count > 0) {
+                    // Animated torch-flicker inputs.
+                    loc = glGetUniformLocation(program, "u_time");
+                    if (loc >= 0) { glUniform1f(loc, impl_->time_seconds); }
+                    loc = glGetUniformLocation(program, "u_spot_flicker");
+                    if (loc >= 0) { glUniform1f(loc, impl_->spot_flicker); }
+                    float pos[kMaxSpotLights * 3], dir[kMaxSpotLights * 3],
+                          col[kMaxSpotLights * 3];
+                    float inten[kMaxSpotLights], rng[kMaxSpotLights],
+                          ci[kMaxSpotLights], co[kMaxSpotLights];
+                    for (int i = 0; i < spot_count; ++i) {
+                        const SpotLight& s = spots[static_cast<std::size_t>(i)];
+                        const Vec3 sd = normalize(s.direction);
+                        pos[i*3+0] = s.position.x; pos[i*3+1] = s.position.y; pos[i*3+2] = s.position.z;
+                        dir[i*3+0] = sd.x;         dir[i*3+1] = sd.y;         dir[i*3+2] = sd.z;
+                        col[i*3+0] = s.color.r;    col[i*3+1] = s.color.g;    col[i*3+2] = s.color.b;
+                        inten[i] = s.intensity;
+                        rng[i]   = s.range;
+                        ci[i]    = std::cos(s.inner_cone);
+                        co[i]    = std::cos(s.outer_cone);
+                    }
+                    const auto set3 = [&](const char* n, const float* p) {
+                        const int l = glGetUniformLocation(program, n);
+                        if (l >= 0) { glUniform3fv(l, spot_count, p); }
+                    };
+                    const auto set1 = [&](const char* n, const float* p) {
+                        const int l = glGetUniformLocation(program, n);
+                        if (l >= 0) { glUniform1fv(l, spot_count, p); }
+                    };
+                    set3("u_spot_pos", pos);
+                    set3("u_spot_dir", dir);
+                    set3("u_spot_color", col);
+                    set1("u_spot_intensity", inten);
+                    set1("u_spot_range", rng);
+                    set1("u_spot_cos_inner", ci);
+                    set1("u_spot_cos_outer", co);
                 }
 
                 // ---- Material parameter uniforms ----
@@ -2183,6 +2258,71 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
     glActiveTexture(GL_TEXTURE0);
     glDisable(GL_DEPTH_TEST);
     if (render_mode == 0) { glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); }
+
+    // ---- Debug line draw (submit_debug_line submissions) ----
+    if (impl_->n_debug_lines > 0) {
+        // Find the compiled mgl3d.debug_draw program (single variant, key 0).
+        unsigned int debug_prog = 0;
+        for (const PackageRecord& pr : impl_->packages) {
+            if (pr.decl.name == "mgl3d.debug_draw" && !pr.gl_programs.empty()) {
+                debug_prog = pr.gl_programs[0];
+                break;
+            }
+        }
+
+        if (debug_prog != 0) {
+            // Lazy-init VAO/VBO.
+            if (impl_->debug_line_vao == 0) {
+                glGenVertexArrays(1, &impl_->debug_line_vao);
+                glGenBuffers(1,     &impl_->debug_line_vbo);
+                glBindVertexArray(impl_->debug_line_vao);
+                glBindBuffer(GL_ARRAY_BUFFER, impl_->debug_line_vbo);
+                // layout(location=0) vec3 position, layout(location=4) vec4 color
+                // stride = 7 floats = 28 bytes
+                glEnableVertexAttribArray(0);
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE,
+                    7 * static_cast<GLsizei>(sizeof(float)), nullptr);
+                glEnableVertexAttribArray(4);
+                glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE,
+                    7 * static_cast<GLsizei>(sizeof(float)),
+                    reinterpret_cast<const void*>(3 * sizeof(float)));
+                glBindVertexArray(0);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+            }
+
+            // Expand DebugLineEntry{a,b,color} → two interleaved vertices per line.
+            struct DLV { float x, y, z, r, g, b, a; };
+            std::vector<DLV> verts;
+            verts.reserve(static_cast<std::size_t>(impl_->n_debug_lines) * 2);
+            for (std::uint32_t li = 0; li < impl_->n_debug_lines; ++li) {
+                const Impl::DebugLineEntry& e = impl_->debug_lines_buf[li];
+                verts.push_back({e.a.x, e.a.y, e.a.z,
+                                 e.color.r, e.color.g, e.color.b, e.color.a});
+                verts.push_back({e.b.x, e.b.y, e.b.z,
+                                 e.color.r, e.color.g, e.color.b, e.color.a});
+            }
+
+            glBindBuffer(GL_ARRAY_BUFFER, impl_->debug_line_vbo);
+            glBufferData(GL_ARRAY_BUFFER,
+                static_cast<GLsizeiptr>(verts.size() * sizeof(DLV)),
+                verts.data(), GL_STREAM_DRAW);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LEQUAL);
+            glUseProgram(debug_prog);
+            const int vp_loc = glGetUniformLocation(debug_prog, "u_vp");
+            if (vp_loc >= 0) {
+                glUniformMatrix4fv(vp_loc, 1, GL_FALSE,
+                    reinterpret_cast<const float*>(&view_proj));
+            }
+            glBindVertexArray(impl_->debug_line_vao);
+            glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(verts.size()));
+            glBindVertexArray(0);
+            glUseProgram(0);
+            glDisable(GL_DEPTH_TEST);
+        }
+    }
 }
 
 void RenderSystem::shutdown_gl() noexcept {
@@ -2206,6 +2346,8 @@ void RenderSystem::shutdown_gl() noexcept {
     if (impl_->particle_quad_vbo  != 0) { glDeleteBuffers(1,       &impl_->particle_quad_vbo);  impl_->particle_quad_vbo  = 0; }
     if (impl_->particle_inst_vbo  != 0) { glDeleteBuffers(1,       &impl_->particle_inst_vbo);  impl_->particle_inst_vbo  = 0; }
     if (impl_->particle_white_tex != 0) { glDeleteTextures(1,      &impl_->particle_white_tex); impl_->particle_white_tex = 0; }
+    if (impl_->debug_line_vao     != 0) { glDeleteVertexArrays(1, &impl_->debug_line_vao);      impl_->debug_line_vao     = 0; }
+    if (impl_->debug_line_vbo     != 0) { glDeleteBuffers(1,      &impl_->debug_line_vbo);      impl_->debug_line_vbo     = 0; }
     impl_->gl_ready_ = false;
 }
 

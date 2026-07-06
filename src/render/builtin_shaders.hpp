@@ -288,13 +288,18 @@ void main() {
                 // Sample flame noise in the plane perpendicular to the cone axis
                 // and flow it over time, then shift the cone edge by it — so the
                 // lit outline ripples and "dances" like firelight on the walls.
+                // A per-light seed offsets the noise field (and the time phase) so
+                // every torch produces its own unique flicker pattern.
+                vec2 lseed = vec2(float(i) * 37.13, float(i) * 71.97);
+                float lphase = float(i) * 2.3987;
                 vec3 ref = abs(axis.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
                 vec3 tx  = normalize(cross(ref, axis));
                 vec3 ty  = cross(axis, tx);
                 vec3 dw  = -Ls;
-                vec2 uv  = vec2(dot(dw, tx), dot(dw, ty)) * 7.0;
-                float n  = mgl3d_vnoise(uv + vec2(0.0, -u_time * 3.75))
-                         + 0.5 * mgl3d_vnoise(uv * 2.0 + vec2(u_time * 2.85, -u_time * 4.95));
+                vec2 uv  = vec2(dot(dw, tx), dot(dw, ty)) * 7.0 + lseed;
+                float t  = u_time + lphase;
+                float n  = mgl3d_vnoise(uv + vec2(0.0, -t * 3.75))
+                         + 0.5 * mgl3d_vnoise(uv * 2.0 + vec2(t * 2.85, -t * 4.95));
                 float edge = ((n / 1.5) - 0.5) * 0.02 * u_spot_flicker;
                 outer += edge;
                 inner += edge;

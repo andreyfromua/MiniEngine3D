@@ -92,6 +92,11 @@ struct SceneManifest {
     // Punctual lights embedded in the loaded models (KHR_lights_punctual).
     std::vector<ManifestLight> embedded_lights;
 
+    // Infinite-corridor tiling: how much adjacent tile segments overlap along X
+    // (a "negative offset"). Subtracted from the measured tile length so pillar
+    // columns at the seam meet instead of leaving a gap. 0 = butt-join at bounds.
+    float segment_overlap{0.0f};
+
     std::unordered_map<std::string, ModelHandle> assets;   // name → handle
     std::unordered_map<std::string, PathHandle>  paths;    // name → handle
 

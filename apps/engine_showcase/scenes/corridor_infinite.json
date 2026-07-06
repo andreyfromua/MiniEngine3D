@@ -24,6 +24,8 @@
     "smoke": true
   },
 
+  "segment_overlap": 0.275,
+
   "assets": {
     "environment": "/Users/andrii.zaikin/src/MyModels/MyPrototypes3D/Castle_Corridor_Repeatable_Textured_Low-Poly.glb",
     "hero":        "/Users/andrii.zaikin/src/MyModels/MyPrototypes3D/Mixamo_Ninja_Animated.glb"

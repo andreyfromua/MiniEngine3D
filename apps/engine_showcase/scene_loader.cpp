@@ -539,6 +539,12 @@ SceneManifest SceneLoader::load(const std::string& manifest_path,
         }
     }
 
+    // ---- Infinite-corridor segment overlap (negative offset) ----
+    {
+        const char* sop = jfind(rs, re, "segment_overlap");
+        if (sop) { jread_float(sop, m.segment_overlap); }
+    }
+
     // ---- Assets -------------------------------------------
     const char* ap = jfind(rs, re, "assets");
     if (ap && *ap == '{') {

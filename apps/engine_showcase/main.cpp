@@ -470,6 +470,7 @@ private:
     // clip ordering differs across models). -1 when the model lacks the clip.
     int run_clip_index_{-1};
     int jump_clip_index_{-1};
+    int running_jump_clip_index_{-1};  // used when jumping while moving
     int idle_clip_index_{-1};
 
     // Socket attachment for spark emitter (showcase-specific)
@@ -961,12 +962,17 @@ void ShowcaseApplication::setup_infinite_corridor(EngineServices& services) {
         }
     }
     if (xmax <= xmin) { tile_segment_indices_.clear(); return; }
-    tile_length_   = xmax - xmin;
+    // The step between segments is the bounds width minus a configurable overlap
+    // ("negative offset"), so pillar columns at the seam meet with no gap. The
+    // overlap is clamped so the step stays positive.
+    const float bounds_w = xmax - xmin;
+    const float overlap  = clamp(scene_manifest_.segment_overlap, 0.0f, bounds_w * 0.9f);
+    tile_length_   = bounds_w - overlap;
     tile_center_x_ = 0.5f * (xmin + xmax);
 
     std::fprintf(stdout,
-        "[ShowcaseApp] Infinite corridor: %zu segments, tile length %.2f\n",
-        tile_segment_indices_.size(), tile_length_);
+        "[ShowcaseApp] Infinite corridor: %zu segments, bounds %.2f, overlap %.2f, step %.2f\n",
+        tile_segment_indices_.size(), bounds_w, overlap, tile_length_);
 
     update_infinite_corridor();
 }
@@ -1083,6 +1089,7 @@ void ShowcaseApplication::setup_primary_entity(EngineServices& services) {
     hero_anim_state_   = HeroAnimState::Idle;
     run_clip_index_    = -1;
     jump_clip_index_   = -1;
+    running_jump_clip_index_ = -1;
     idle_clip_index_   = -1;
 
     if (primary_entity_idx_ < 0) { return; }
@@ -1097,6 +1104,7 @@ void ShowcaseApplication::setup_primary_entity(EngineServices& services) {
     // Resolve the semantic hero clips by name (order-independent).
     run_clip_index_  = clip_index_by_name("Run");
     jump_clip_index_ = clip_index_by_name("Jump_High");
+    running_jump_clip_index_ = clip_index_by_name("RunningJump");
     idle_clip_index_ = clip_index_by_name("Idle");
 
     // Start the hero in its Idle state with the "Idle" clip looping,
@@ -1353,39 +1361,56 @@ void ShowcaseApplication::on_fixed_update(const FixedUpdateContext& ctx) {
             auto& anim = services_->animators();
             const bool is_moving = move_fwd || move_bwd;
 
-            auto play_clip = [&](int idx, LoopMode loop) {
-                PlaybackRequest req;
-                req.clip      = anim_clips_[static_cast<std::size_t>(idx)];
-                req.loop_mode = loop;
-                req.speed     = anim_speed_;
-                anim.play(animator_, req);
+            // Smoothly blend into the next clip over `dur` seconds instead of a
+            // hard cut, so cycle transitions (Idle<->Run) and jumps ease in/out.
+            // Locomotion loops get a longer blend; jumps a snappier one.
+            constexpr float k_locomotion_fade = 0.18f;
+            constexpr float k_jump_fade        = 0.10f;
+            auto fade_to_clip = [&](int idx, LoopMode loop, float dur) {
+                CrossFadeRequest cfr;
+                cfr.target_clip   = anim_clips_[static_cast<std::size_t>(idx)];
+                cfr.fade_duration = dur;
+                cfr.loop_mode     = loop;
+                cfr.speed         = anim_speed_;
+                anim.cross_fade(animator_, cfr);
                 anim_playing_      = true;
                 active_clip_index_ = idx;
             };
 
             // Jump (one-shot) takes priority: it interrupts Run/Idle and returns
             // to whichever suits the movement state when the clip finishes.
+            // Jumping while moving uses the "RunningJump" clip (a forward leap)
+            // when available; a standing jump uses "Jump_High".
             const bool jump_pressed = snap.key_pressed(KeyCode::Space);
-            if (jump_pressed && jump_clip_index_ >= 0
+            const int  jump_variant = (is_moving && running_jump_clip_index_ >= 0)
+                                        ? running_jump_clip_index_ : jump_clip_index_;
+            if (jump_pressed && jump_variant >= 0
                     && hero_anim_state_ != HeroAnimState::Jumping) {
-                play_clip(jump_clip_index_, LoopMode::Once); // "Jump"
+                fade_to_clip(jump_variant, LoopMode::Once, k_jump_fade);
                 hero_anim_state_ = HeroAnimState::Jumping;
             } else if (hero_anim_state_ == HeroAnimState::Jumping) {
-                const bool jump_done = anim.state(animator_) != AnimatorState::Playing
-                                    || anim.phase(animator_).normalized >= 0.999f;
+                // While the blend INTO the jump is still running the animator
+                // reports CrossFading, not Playing — don't treat that as "done".
+                bool jump_done = false;
+                const AnimatorState st = anim.state(animator_);
+                if (st != AnimatorState::CrossFading) {
+                    jump_done = (st != AnimatorState::Playing)
+                             || anim.phase(animator_).normalized >= 0.999f;
+                }
                 if (jump_done) {
-                    play_clip(is_moving ? run_clip_index_ : idle_clip_index_, LoopMode::Loop);
+                    fade_to_clip(is_moving ? run_clip_index_ : idle_clip_index_,
+                                 LoopMode::Loop, k_jump_fade);
                     hero_anim_state_ = is_moving ? HeroAnimState::Running
                                                  : HeroAnimState::Idle;
                 }
             } else if (is_moving) {
                 if (hero_anim_state_ != HeroAnimState::Running) {
-                    play_clip(run_clip_index_, LoopMode::Loop); // "Run"
+                    fade_to_clip(run_clip_index_, LoopMode::Loop, k_locomotion_fade); // "Run"
                     hero_anim_state_ = HeroAnimState::Running;
                 }
             } else {
                 if (hero_anim_state_ != HeroAnimState::Idle) {
-                    play_clip(idle_clip_index_, LoopMode::Loop); // "Idle"
+                    fade_to_clip(idle_clip_index_, LoopMode::Loop, k_locomotion_fade); // "Idle"
                     hero_anim_state_ = HeroAnimState::Idle;
                 }
             }

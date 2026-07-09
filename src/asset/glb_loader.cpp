@@ -495,6 +495,10 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
             };
 
             md.vertex_data.resize(vc * stride, 0.0f);
+            std::vector<ModelPrimitive::SkinVertex> skin_vertices;
+            if (jnt_acc && wgt_acc) {
+                skin_vertices.reserve(vc);
+            }
             Aabb bounds;
             bool first = true;
 
@@ -561,6 +565,14 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
                 } else {
                     dst[20] = 1.0f; dst[21] = dst[22] = dst[23] = 0.0f;
                 }
+
+                if (jnt_acc && wgt_acc) {
+                    skin_vertices.push_back(ModelPrimitive::SkinVertex{
+                        vpos,
+                        Vec4{dst[16], dst[17], dst[18], dst[19]},
+                        Vec4{dst[20], dst[21], dst[22], dst[23]},
+                    });
+                }
             }
             md.bounds = first ? Aabb{} : bounds;
 
@@ -607,6 +619,7 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
                 mp.material_instance = mat_inst_h;
                 mp.node_index        = node_idx;
                 mp.bounds          = md.bounds;
+                mp.skin_vertices   = std::move(skin_vertices);
                 result.resource.primitives.push_back(std::move(mp));
             }
         }

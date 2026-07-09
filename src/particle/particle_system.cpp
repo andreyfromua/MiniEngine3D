@@ -64,6 +64,8 @@ struct ParticlePool {
     std::vector<float>         turbulence_phase;
     std::vector<bool>          alive;
     std::vector<std::uint32_t> free_slots;
+    std::vector<std::uint32_t> active_slots;
+    std::vector<std::uint32_t> active_slot_positions;
     std::uint32_t capacity{0};
     std::uint32_t live_count{0};
 
@@ -87,6 +89,9 @@ struct ParticlePool {
         drag_coefficient.assign(cap, 0.0f);
         turbulence_phase.assign(cap, 0.0f);
         alive.assign(cap, false);
+        active_slots.clear();
+        active_slots.reserve(cap);
+        active_slot_positions.assign(cap, std::numeric_limits<std::uint32_t>::max());
         render_entries.resize(cap);
         render_count = 0;
         live_count = 0;
@@ -99,12 +104,12 @@ struct ParticlePool {
     }
 
     void clear_all() {
-        for (std::uint32_t i = 0; i < capacity; ++i) {
-            if (alive[i]) {
-                alive[i] = false;
-                free_slots.push_back(i);
-            }
+        for (std::uint32_t i : active_slots) {
+            alive[i] = false;
+            active_slot_positions[i] = std::numeric_limits<std::uint32_t>::max();
+            free_slots.push_back(i);
         }
+        active_slots.clear();
         live_count = 0;
         render_count = 0;
     }
@@ -115,6 +120,15 @@ struct ParticlePool {
         alive[idx] = false;
         free_slots.push_back(idx);
         if (live_count > 0) { --live_count; }
+
+        const std::uint32_t pos = active_slot_positions[idx];
+        if (pos < active_slots.size() && active_slots[pos] == idx) {
+            const std::uint32_t last = active_slots.back();
+            active_slots[pos] = last;
+            active_slot_positions[last] = pos;
+            active_slots.pop_back();
+        }
+        active_slot_positions[idx] = std::numeric_limits<std::uint32_t>::max();
     }
 };
 
@@ -303,16 +317,14 @@ struct ParticleSystem::Impl {
                     // Find oldest alive particle (highest normalized age)
                     std::uint32_t oldest_idx = std::numeric_limits<std::uint32_t>::max();
                     float oldest_age = -1.0f;
-                    for (std::uint32_t i = 0; i < pool.capacity; ++i) {
-                        if (pool.alive[i]) {
-                            float total = pool.lifetime_total[i];
-                            float age = (total > 0.0f)
-                                ? (1.0f - pool.lifetime_remaining[i] / total)
-                                : 1.0f;
-                            if (age > oldest_age) {
-                                oldest_age = age;
-                                oldest_idx = i;
-                            }
+                    for (std::uint32_t i : pool.active_slots) {
+                        float total = pool.lifetime_total[i];
+                        float age = (total > 0.0f)
+                            ? (1.0f - pool.lifetime_remaining[i] / total)
+                            : 1.0f;
+                        if (age > oldest_age) {
+                            oldest_age = age;
+                            oldest_idx = i;
                         }
                     }
                     if (oldest_idx == std::numeric_limits<std::uint32_t>::max()) {
@@ -334,6 +346,8 @@ struct ParticleSystem::Impl {
         std::uint32_t slot = pool.free_slots.back();
         pool.free_slots.pop_back();
         pool.alive[slot] = true;
+        pool.active_slot_positions[slot] = static_cast<std::uint32_t>(pool.active_slots.size());
+        pool.active_slots.push_back(slot);
         ++pool.live_count;
         ++inst.spawned_total;
 
@@ -386,17 +400,25 @@ struct ParticleSystem::Impl {
         const EmitterResourceDesc* desc_ptr = get_resource(inst.resource);
         if (!desc_ptr) { return; }
         const EmitterResourceDesc& desc = *desc_ptr;
+        auto& pool = inst.pool;
 
         // Check time domain
         if (desc.time_domain != domain) { return; }
 
         // Quality tier skip
-        if (quality_settings.tier == DensityTier::Disabled) { return; }
+        if (quality_settings.tier == DensityTier::Disabled) {
+            pool.clear_all();
+            return;
+        }
         if (quality_settings.disable_decorative && desc.readability == ReadabilityTier::Decorative) {
+            pool.clear_all();
             return;
         }
 
-        if (!inst.enabled) { return; }
+        if (!inst.enabled) {
+            pool.clear_all();
+            return;
+        }
         if (!inst.playing || inst.paused) { return; }
 
         inst.time += dt;
@@ -448,11 +470,10 @@ struct ParticleSystem::Impl {
             }
         }
 
-        auto& pool = inst.pool;
-
-        // ---- Simulate alive particles ----
-        for (std::uint32_t i = 0; i < pool.capacity; ++i) {
-            if (!pool.alive[i]) { continue; }
+        // ---- Simulate alive particles and build render entries ----
+        pool.render_count = 0;
+        for (std::size_t live_i = 0; live_i < pool.active_slots.size(); ) {
+            const std::uint32_t i = pool.active_slots[live_i];
 
             float lt_rem   = pool.lifetime_remaining[i];
             float lt_total = pool.lifetime_total[i];
@@ -542,12 +563,6 @@ struct ParticleSystem::Impl {
             }
 
             pool.lifetime_remaining[i] = lt_rem;
-        }
-
-        // ---- Build render entries ----
-        pool.render_count = 0;
-        for (std::uint32_t i = 0; i < pool.capacity; ++i) {
-            if (!pool.alive[i]) { continue; }
 
             ParticleRenderEntry& entry = pool.render_entries[pool.render_count];
 
@@ -571,6 +586,7 @@ struct ParticleSystem::Impl {
             entry.atlas_frame = pool.atlas_frame[i];
 
             ++pool.render_count;
+            ++live_i;
         }
 
         ++inst.submission_count;

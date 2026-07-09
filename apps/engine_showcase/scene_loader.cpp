@@ -545,6 +545,12 @@ SceneManifest SceneLoader::load(const std::string& manifest_path,
         if (sop) { jread_float(sop, m.segment_overlap); }
     }
 
+    // ---- Procedural obstacle crates ----
+    {
+        const char* cp = jfind(rs, re, "crates");
+        if (cp) { jread_bool(cp, m.spawn_crates); }
+    }
+
     // ---- Assets -------------------------------------------
     const char* ap = jfind(rs, re, "assets");
     if (ap && *ap == '{') {

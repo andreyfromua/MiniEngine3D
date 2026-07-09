@@ -142,7 +142,7 @@ Status Platform::initialize(
     emscripten_webgl_init_context_attributes(&attr);
     attr.alpha = EM_TRUE;
     attr.depth = EM_TRUE;
-    attr.stencil = EM_FALSE;
+    attr.stencil = EM_TRUE;
     attr.antialias = EM_TRUE;
     attr.premultipliedAlpha = EM_TRUE;
     attr.preserveDrawingBuffer = EM_FALSE;
@@ -186,6 +186,7 @@ Status Platform::initialize(
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_STENCIL_BITS, 8);
 #if defined(__APPLE__)
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
 #endif

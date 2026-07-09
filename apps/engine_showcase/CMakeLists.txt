@@ -1,4 +1,18 @@
-add_executable(engine_showcase main.cpp scene_loader.cpp)
+add_executable(
+    engine_showcase
+    main.cpp
+    actor_bounds.cpp
+    scene_loader.cpp
+    particle_fx_controller.cpp
+    crate_obstacle_system.cpp
+    hero_controller.cpp
+    hero_locomotion_controller.cpp
+    shuriken_projectile_system.cpp
+    showcase_gui_controller.cpp
+    render_submission_builder.cpp
+    debug_drawer.cpp
+    lighting_controller.cpp
+)
 target_link_libraries(engine_showcase PRIVATE MGL3D::mgl3d)
 target_compile_features(engine_showcase PRIVATE cxx_std_20)
 mgl3d_enable_strict_warnings(engine_showcase)

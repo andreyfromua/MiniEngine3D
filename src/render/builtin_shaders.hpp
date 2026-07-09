@@ -502,10 +502,11 @@ float particle_shape_mask(vec2 uv) {
         return clamp(body * lick * smoothstep(0.0, 0.08, y), 0.0, 1.0);
     }
     if (u_appearance == 2) {
-        float coarse = particle_noise(uv * 3.2 + vec2(2.7, 5.1));
-        float fine = particle_noise(uv * 7.3 + vec2(9.2, 1.4));
-        float cloud = mix(0.70, 1.15, 0.72 * coarse + 0.28 * fine);
-        return clamp(radial * cloud, 0.0, 1.0);
+        vec2 smoke_p = vec2(p.x * 0.90, p.y * 0.78);
+        float soft_body = 1.0 - smoothstep(0.34, 1.0, length(smoke_p));
+        float top_feather = smoothstep(0.0, 0.18, uv.y)
+                          * (1.0 - smoothstep(0.86, 1.0, uv.y));
+        return clamp(radial * soft_body * top_feather, 0.0, 1.0);
     }
     if (u_appearance == 3) { return 1.0; }
     return radial;

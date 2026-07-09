@@ -216,6 +216,8 @@ struct AnimatorData {
     std::uint32_t    root_joint_index{0};
     Vec3             prev_root_t{};
     Quat             prev_root_r{Quat::identity()};
+    Vec3             root_consumed_t{};
+    Quat             root_consumed_r{Quat::identity()};
     RootMotionResult rm_result;
     std::uint32_t    tick_seq{0};
     bool             rm_acked{false};
@@ -567,9 +569,12 @@ struct AnimatorSystem::Impl {
                 ad.rm_result.has_request         = true;
                 ad.rm_result.tick_sequence       = ad.tick_seq;
 
-                // Zero out root translation (visual root stays in place until acked).
-                root_jt.translation = {};
-                root_jt.rotation    = Quat::identity();
+                // Keep unaccepted root motion in the pose. The gameplay
+                // controller acknowledges only what it applied to the actor
+                // body, so authored hip/root offsets and lean remain visible
+                // while accepted locomotion is compensated out.
+                root_jt.translation = cur_t - ad.root_consumed_t;
+                root_jt.rotation    = normalize(inverse(ad.root_consumed_r) * cur_r);
             } else if (ad.root_policy == RootMotionPolicy::AnalyzeOnly) {
                 // Expose delta without moving anything.
                 const Vec3 desired_t = cur_t - ad.prev_root_t;
@@ -841,6 +846,27 @@ AnimClipHandle AnimatorSystem::current_clip(AnimatorHandle handle) const noexcep
 
 // ---- Root motion --------------------------------------------------------
 
+void AnimatorSystem::set_root_motion_policy(AnimatorHandle handle,
+                                             RootMotionPolicy policy,
+                                             std::uint32_t root_joint_index) noexcept {
+    AnimatorData* ad = impl_->animators.get(handle);
+    if (!ad) { return; }
+
+    ad->root_policy = policy;
+    ad->root_joint_index = root_joint_index;
+    ad->rm_result = {};
+    ad->tick_seq = 0;
+    ad->root_consumed_t = {};
+    ad->root_consumed_r = Quat::identity();
+    if (root_joint_index < ad->local_pose.size()) {
+        ad->prev_root_t = ad->local_pose[root_joint_index].translation;
+        ad->prev_root_r = ad->local_pose[root_joint_index].rotation;
+    } else {
+        ad->prev_root_t = {};
+        ad->prev_root_r = Quat::identity();
+    }
+}
+
 void AnimatorSystem::acknowledge_root_motion(const RootMotionAck& ack) noexcept {
     AnimatorData* ad = impl_->animators.get(ack.animator);
     if (!ad) { return; }
@@ -850,9 +876,19 @@ void AnimatorSystem::acknowledge_root_motion(const RootMotionAck& ack) noexcept 
     const Vec3 da = ack.achieved_translation;
     const Vec3 dd = ad->rm_result.desired_translation;
     ad->rm_result.rejected_translation = {dd.x - da.x, dd.y - da.y, dd.z - da.z};
+    ad->root_consumed_t += da;
+    ad->root_consumed_r = normalize(ack.achieved_rotation * ad->root_consumed_r);
     // Rejected rotation = desired * inverse(achieved)
     ad->rm_result.rejected_rotation =
         normalize(ad->rm_result.desired_rotation * inverse(ack.achieved_rotation));
+
+    if (ad->root_policy == RootMotionPolicy::RequestClamped
+            && ad->root_joint_index < ad->local_pose.size()) {
+        JointTransform& root_jt = ad->local_pose[ad->root_joint_index];
+        root_jt.translation = ad->prev_root_t - ad->root_consumed_t;
+        root_jt.rotation = normalize(inverse(ad->root_consumed_r) * ad->prev_root_r);
+        impl_->compute_palette(*ad);
+    }
 }
 
 RootMotionResult AnimatorSystem::root_motion(AnimatorHandle handle) const noexcept {

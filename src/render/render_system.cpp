@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -17,6 +19,10 @@
 #include <OpenGL/gl3.h>
 #else
 #include <glad/gl.h>
+#endif
+
+#ifndef GL_STENCIL_BITS
+#define GL_STENCIL_BITS 0x0D57
 #endif
 
 namespace mgl3d {
@@ -124,6 +130,31 @@ struct MeshRecord {
     unsigned int vao{0};
     unsigned int vbo{0};
     unsigned int ibo{0};
+
+    struct ShadowSource {
+        struct Face {
+            std::uint32_t a;
+            std::uint32_t b;
+            std::uint32_t c;
+        };
+        struct EdgeFace {
+            std::uint32_t face;
+            std::uint32_t a;
+            std::uint32_t b;
+        };
+        struct Edge {
+            EdgeFace first{};
+            EdgeFace second{};
+            std::uint8_t face_count{0};
+        };
+
+        bool has_skin{false};
+        std::vector<Vec3> positions;
+        std::vector<Vec4> joints;
+        std::vector<Vec4> weights;
+        std::vector<Face> faces;
+        std::vector<Edge> edges;
+    } shadow_source;
 };
 
 // One draw call to be dispatched by draw_pending().
@@ -134,6 +165,10 @@ struct PendingDraw {
     Mat4                   transform{Mat4::identity()};
     MaterialInstanceHandle material_instance{};
     std::vector<Mat4>      joint_palette;     // non-empty → skinned
+    MeshHandle             mesh{};
+    RenderQueueId          queue{RenderQueueId::Opaque};
+    Aabb                   world_bounds{};
+    bool                   casts_shadow{true};
 };
 
 struct TextureRecord {
@@ -232,6 +267,25 @@ struct RenderSystem::Impl {
     // Debug line rendering (submit_debug_line → draw in draw_pending)
     GLuint debug_line_vao{0};
     GLuint debug_line_vbo{0};
+
+    ShadowVolumeSettings shadow_volume_settings{};
+    bool shadow_stencil_checked{false};
+    bool shadow_stencil_supported{false};
+    GLuint shadow_volume_vao{0};
+    GLuint shadow_volume_vbo{0};
+    GLuint shadow_volume_program{0};
+    GLuint shadow_overlay_vao{0};
+    GLuint shadow_overlay_program{0};
+    GLint shadow_volume_vp_uniform{-1};
+    GLint shadow_volume_opacity_uniform{-1};
+    GLint shadow_overlay_opacity_uniform{-1};
+    std::vector<Vec3> shadow_volume_vertices;
+    std::vector<Vec3> shadow_planar_vertices;
+    std::vector<Vec3> shadow_world_positions;
+    std::vector<Vec2> shadow_projected_points;
+    std::vector<Vec2> shadow_projected_hull;
+    std::vector<unsigned char> shadow_face_facing;
+
     // Cached separate matrices for particle billboard uniforms
     Mat4 last_view_matrix{Mat4::identity()};
     Mat4 last_proj_matrix{Mat4::identity()};
@@ -245,8 +299,10 @@ struct RenderSystem::Impl {
     int  render_mode_{3};       // 0=wire 1=solid 2=textured 3=fullPBR
 
     void init_geo_shader() noexcept;
+    void init_shadow_volume_resources() noexcept;
     void delete_mesh_gl(MeshRecord& mr) noexcept;
     void gl_compile_package(PackageRecord& pkg) noexcept;
+    void draw_shadow_volumes(const Mat4& view_proj) noexcept;
 
     template <typename Tag>
     static void ensure_slot(std::vector<Tag>& v, std::uint32_t index) {
@@ -387,6 +443,196 @@ unsigned int compile_gl_shader(GLenum type, const char* src) noexcept {
     return sh;
 }
 
+unsigned int link_gl_program(unsigned int vert, unsigned int frag, const char* label) noexcept {
+    if (vert == 0 || frag == 0) { return 0; }
+    unsigned int prog = glCreateProgram();
+    glAttachShader(prog, vert);
+    glAttachShader(prog, frag);
+    glLinkProgram(prog);
+    int ok = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        char log[1024];
+        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        fprintf(stderr, "[mgl3d] %s program link error:\n%s\n", label, log);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+
+struct PositionKey {
+    int x{0};
+    int y{0};
+    int z{0};
+    [[nodiscard]] bool operator==(const PositionKey& rhs) const noexcept {
+        return x == rhs.x && y == rhs.y && z == rhs.z;
+    }
+};
+
+struct PositionKeyHash {
+    [[nodiscard]] std::size_t operator()(const PositionKey& k) const noexcept {
+        std::size_t h = static_cast<std::size_t>(static_cast<std::uint32_t>(k.x));
+        h ^= static_cast<std::size_t>(static_cast<std::uint32_t>(k.y)) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= static_cast<std::size_t>(static_cast<std::uint32_t>(k.z)) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+PositionKey position_key(Vec3 p) noexcept {
+    constexpr float k_quantize = 100000.0f;
+    return {
+        static_cast<int>(std::lround(p.x * k_quantize)),
+        static_cast<int>(std::lround(p.y * k_quantize)),
+        static_cast<int>(std::lround(p.z * k_quantize)),
+    };
+}
+
+std::uint64_t edge_key(std::uint32_t a, std::uint32_t b) noexcept {
+    const std::uint32_t lo = std::min(a, b);
+    const std::uint32_t hi = std::max(a, b);
+    return (static_cast<std::uint64_t>(lo) << 32u) | static_cast<std::uint64_t>(hi);
+}
+
+Vec3 skin_shadow_position(Vec3 p,
+                          Vec4 joints,
+                          Vec4 weights,
+                          const std::vector<Mat4>& palette) noexcept {
+    Vec3 skinned{0.0f, 0.0f, 0.0f};
+    float total_weight = 0.0f;
+    const auto apply = [&](float joint, float weight) {
+        if (weight <= 0.0f) { return; }
+        const int index = static_cast<int>(joint + 0.5f);
+        if (index < 0 || static_cast<std::size_t>(index) >= palette.size()) { return; }
+        const Vec4 tp = palette[static_cast<std::size_t>(index)] * Vec4{p, 1.0f};
+        skinned += tp.xyz() * weight;
+        total_weight += weight;
+    };
+
+    apply(joints.x, weights.x);
+    apply(joints.y, weights.y);
+    apply(joints.z, weights.z);
+    apply(joints.w, weights.w);
+    return total_weight > 0.0f ? skinned : p;
+}
+
+MeshRecord::ShadowSource build_shadow_source(const MeshDesc& desc) {
+    MeshRecord::ShadowSource out;
+    if (desc.topology != PrimitiveTopology::Triangles
+            || desc.layout.stride_floats == 0
+            || desc.vertex_count == 0
+            || desc.vertex_data.empty()) {
+        return out;
+    }
+
+    std::uint32_t offset = 0;
+    std::uint32_t position_offset = std::numeric_limits<std::uint32_t>::max();
+    std::uint32_t joints_offset = std::numeric_limits<std::uint32_t>::max();
+    std::uint32_t weights_offset = std::numeric_limits<std::uint32_t>::max();
+    for (const auto& attr : desc.layout.attributes) {
+        if (attr.semantic == VertexSemantic::Position) { position_offset = offset; }
+        if (attr.semantic == VertexSemantic::Joints0) { joints_offset = offset; }
+        if (attr.semantic == VertexSemantic::Weights0) { weights_offset = offset; }
+        offset += static_cast<std::uint32_t>(std::max(semantic_components(attr.semantic), 0));
+    }
+    if (position_offset == std::numeric_limits<std::uint32_t>::max()) { return out; }
+    if (position_offset + 3u > desc.layout.stride_floats) { return out; }
+    const bool has_skin = joints_offset != std::numeric_limits<std::uint32_t>::max()
+        && weights_offset != std::numeric_limits<std::uint32_t>::max()
+        && joints_offset + 4u <= desc.layout.stride_floats
+        && weights_offset + 4u <= desc.layout.stride_floats;
+    out.has_skin = has_skin;
+
+    std::unordered_map<PositionKey, std::uint32_t, PositionKeyHash> welded;
+    welded.reserve(desc.vertex_count);
+    if (has_skin) {
+        out.joints.reserve(desc.vertex_count);
+        out.weights.reserve(desc.vertex_count);
+    }
+    std::vector<std::uint32_t> remap(desc.vertex_count, 0u);
+    for (std::uint32_t v = 0; v < desc.vertex_count; ++v) {
+        const std::size_t vertex_base = static_cast<std::size_t>(v) * desc.layout.stride_floats;
+        const std::size_t base = vertex_base + position_offset;
+        const Vec3 p{
+            desc.vertex_data[base + 0],
+            desc.vertex_data[base + 1],
+            desc.vertex_data[base + 2],
+        };
+        Vec4 joints{0.0f, 0.0f, 0.0f, 0.0f};
+        Vec4 weights{1.0f, 0.0f, 0.0f, 0.0f};
+        if (has_skin) {
+            const std::size_t jb = vertex_base + joints_offset;
+            const std::size_t wb = vertex_base + weights_offset;
+            joints = {
+                desc.vertex_data[jb + 0],
+                desc.vertex_data[jb + 1],
+                desc.vertex_data[jb + 2],
+                desc.vertex_data[jb + 3],
+            };
+            weights = {
+                desc.vertex_data[wb + 0],
+                desc.vertex_data[wb + 1],
+                desc.vertex_data[wb + 2],
+                desc.vertex_data[wb + 3],
+            };
+        }
+        const PositionKey key = position_key(p);
+        const auto [it, inserted] = welded.emplace(key, static_cast<std::uint32_t>(out.positions.size()));
+        if (inserted) {
+            out.positions.push_back(p);
+            if (has_skin) {
+                out.joints.push_back(joints);
+                out.weights.push_back(weights);
+            }
+        }
+        remap[v] = it->second;
+    }
+
+    const std::uint32_t source_count = desc.indices.empty()
+        ? desc.vertex_count
+        : static_cast<std::uint32_t>(desc.indices.size());
+    out.faces.reserve(source_count / 3u);
+    std::unordered_map<std::uint64_t, std::uint32_t> edge_lookup;
+    edge_lookup.reserve(static_cast<std::size_t>(source_count));
+
+    const auto add_edge = [&](std::uint32_t a, std::uint32_t b, std::uint32_t face) {
+        const std::uint64_t key = edge_key(a, b);
+        const auto [it, inserted] =
+            edge_lookup.emplace(key, static_cast<std::uint32_t>(out.edges.size()));
+        if (inserted) {
+            MeshRecord::ShadowSource::Edge e;
+            e.first = {face, a, b};
+            e.face_count = 1u;
+            out.edges.push_back(e);
+            return;
+        }
+
+        MeshRecord::ShadowSource::Edge& e = out.edges[it->second];
+        if (e.face_count == 1u) {
+            e.second = {face, a, b};
+        }
+        if (e.face_count < 255u) {
+            ++e.face_count;
+        }
+    };
+
+    for (std::uint32_t i = 0; i + 2u < source_count; i += 3u) {
+        const std::uint32_t ia = desc.indices.empty() ? i + 0u : desc.indices[i + 0u];
+        const std::uint32_t ib = desc.indices.empty() ? i + 1u : desc.indices[i + 1u];
+        const std::uint32_t ic = desc.indices.empty() ? i + 2u : desc.indices[i + 2u];
+        const std::uint32_t a = remap[ia];
+        const std::uint32_t b = remap[ib];
+        const std::uint32_t c = remap[ic];
+        if (a == b || b == c || c == a) { continue; }
+        const std::uint32_t face = static_cast<std::uint32_t>(out.faces.size());
+        out.faces.push_back({a, b, c});
+        add_edge(a, b, face);
+        add_edge(b, c, face);
+        add_edge(c, a, face);
+    }
+    return out;
+}
+
 }  // namespace
 
 #if defined(MGL3D_PLATFORM_WEB)
@@ -407,6 +653,31 @@ void main() {
     fragColor = vec4(vec3(0.55 + 0.4 * d), 1.0);
 }
 )";
+static constexpr const char* k_shadow_volume_vert = R"(#version 300 es
+layout(location=0) in vec3 aPosition;
+uniform mat4 u_vp;
+void main() { gl_Position = u_vp * vec4(aPosition, 1.0); }
+)";
+static constexpr const char* k_shadow_volume_frag = R"(#version 300 es
+precision mediump float;
+uniform float u_opacity;
+out vec4 fragColor;
+void main() { fragColor = vec4(0.0, 0.0, 0.0, clamp(u_opacity, 0.0, 1.0)); }
+)";
+static constexpr const char* k_shadow_overlay_vert = R"(#version 300 es
+const vec2 k_pos[3] = vec2[3](
+    vec2(-1.0, -1.0),
+    vec2( 3.0, -1.0),
+    vec2(-1.0,  3.0)
+);
+void main() { gl_Position = vec4(k_pos[gl_VertexID], 0.0, 1.0); }
+)";
+static constexpr const char* k_shadow_overlay_frag = R"(#version 300 es
+precision mediump float;
+uniform float u_opacity;
+out vec4 fragColor;
+void main() { fragColor = vec4(0.0, 0.0, 0.0, clamp(u_opacity, 0.0, 1.0)); }
+)";
 #else
 static constexpr const char* k_geo_vert = R"(#version 330 core
 layout(location=0) in vec3 aPosition;
@@ -423,6 +694,29 @@ void main() {
     float d = max(dot(N, normalize(vec3(0.6, 1.0, 0.5))), 0.0);
     fragColor = vec4(vec3(0.55 + 0.4 * d), 1.0);
 }
+)";
+static constexpr const char* k_shadow_volume_vert = R"(#version 330 core
+layout(location=0) in vec3 aPosition;
+uniform mat4 u_vp;
+void main() { gl_Position = u_vp * vec4(aPosition, 1.0); }
+)";
+static constexpr const char* k_shadow_volume_frag = R"(#version 330 core
+uniform float u_opacity;
+out vec4 fragColor;
+void main() { fragColor = vec4(0.0, 0.0, 0.0, clamp(u_opacity, 0.0, 1.0)); }
+)";
+static constexpr const char* k_shadow_overlay_vert = R"(#version 330 core
+const vec2 k_pos[3] = vec2[3](
+    vec2(-1.0, -1.0),
+    vec2( 3.0, -1.0),
+    vec2(-1.0,  3.0)
+);
+void main() { gl_Position = vec4(k_pos[gl_VertexID], 0.0, 1.0); }
+)";
+static constexpr const char* k_shadow_overlay_frag = R"(#version 330 core
+uniform float u_opacity;
+out vec4 fragColor;
+void main() { fragColor = vec4(0.0, 0.0, 0.0, clamp(u_opacity, 0.0, 1.0)); }
 )";
 #endif
 
@@ -451,6 +745,494 @@ void RenderSystem::Impl::init_geo_shader() noexcept {
     }
     geo_program_     = prog;
     geo_mvp_uniform_ = glGetUniformLocation(prog, "uMVP");
+}
+
+void RenderSystem::Impl::init_shadow_volume_resources() noexcept {
+    if (shadow_volume_program == 0) {
+        const unsigned int vert = compile_gl_shader(GL_VERTEX_SHADER, k_shadow_volume_vert);
+        const unsigned int frag = compile_gl_shader(GL_FRAGMENT_SHADER, k_shadow_volume_frag);
+        shadow_volume_program = link_gl_program(vert, frag, "shadow-volume");
+        if (vert != 0) { glDeleteShader(vert); }
+        if (frag != 0) { glDeleteShader(frag); }
+        if (shadow_volume_program != 0) {
+            shadow_volume_vp_uniform = glGetUniformLocation(shadow_volume_program, "u_vp");
+            shadow_volume_opacity_uniform = glGetUniformLocation(shadow_volume_program, "u_opacity");
+        }
+    }
+
+    if (shadow_overlay_program == 0) {
+        const unsigned int vert = compile_gl_shader(GL_VERTEX_SHADER, k_shadow_overlay_vert);
+        const unsigned int frag = compile_gl_shader(GL_FRAGMENT_SHADER, k_shadow_overlay_frag);
+        shadow_overlay_program = link_gl_program(vert, frag, "shadow-overlay");
+        if (vert != 0) { glDeleteShader(vert); }
+        if (frag != 0) { glDeleteShader(frag); }
+        if (shadow_overlay_program != 0) {
+            shadow_overlay_opacity_uniform = glGetUniformLocation(shadow_overlay_program, "u_opacity");
+        }
+    }
+
+    if (shadow_volume_vao == 0) {
+        glGenVertexArrays(1, &shadow_volume_vao);
+        glGenBuffers(1, &shadow_volume_vbo);
+        glBindVertexArray(shadow_volume_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, shadow_volume_vbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(sizeof(Vec3)), nullptr);
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+
+    if (shadow_overlay_vao == 0) {
+        glGenVertexArrays(1, &shadow_overlay_vao);
+    }
+}
+
+void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
+    const ShadowVolumeSettings& settings = shadow_volume_settings;
+    counters.shadow_stencil_bits = 0;
+    counters.shadow_lights = 0;
+    counters.shadow_casters = 0;
+    counters.shadow_batches = 0;
+    counters.shadow_volume_vertices = 0;
+    counters.shadow_planar_vertices = 0;
+    counters.shadow_volume_overflows = 0;
+    if (!settings.enabled || settings.opacity <= 0.0f || pending_draws.empty()) { return; }
+    if (render_mode_ == 0) { return; }
+
+    GLint bits = 0;
+    if (!shadow_stencil_checked) {
+        glGetIntegerv(GL_STENCIL_BITS, &bits);
+        shadow_stencil_supported = bits > 0;
+        shadow_stencil_checked = true;
+    } else if (shadow_stencil_supported) {
+        glGetIntegerv(GL_STENCIL_BITS, &bits);
+    }
+    counters.shadow_stencil_bits = static_cast<std::uint32_t>(std::max(bits, 0));
+    const bool stencil_available = shadow_stencil_supported;
+
+    init_shadow_volume_resources();
+    if (shadow_volume_program == 0 || shadow_volume_vao == 0 || shadow_volume_vbo == 0
+            || (stencil_available && (shadow_overlay_program == 0 || shadow_overlay_vao == 0))) {
+        return;
+    }
+
+    struct ShadowLight {
+        bool directional{true};
+        bool cone_limited{false};
+        Vec3 direction{0.0f, -1.0f, 0.0f};  // directional: light travel dir; punctual: cone axis
+        Vec3 position{};
+        float cos_outer{-1.0f};
+        float range{0.0f};
+        float extrusion_distance{50.0f};
+        float opacity{0.42f};
+    };
+
+    std::vector<ShadowLight> shadow_lights;
+    shadow_lights.reserve(1u + static_cast<std::size_t>(
+        std::min<std::uint32_t>(settings.max_shadowed_spot_lights, kMaxSpotLights)));
+
+    if (directional_light.intensity > 0.0f && directional_light.direction.length_squared() > 1e-8f) {
+        ShadowLight light;
+        light.directional = true;
+        light.direction = normalize(directional_light.direction);
+        light.extrusion_distance = settings.extrusion_distance;
+        light.opacity = settings.opacity;
+        shadow_lights.push_back(light);
+    }
+
+    if (render_mode_ == 3 && settings.max_shadowed_spot_lights > 0u) {
+        std::uint32_t added = 0u;
+        const std::uint32_t limit = std::min<std::uint32_t>(
+            settings.max_shadowed_spot_lights, kMaxSpotLights);
+        for (const SpotLight& spot : spot_lights) {
+            if (added >= limit) { break; }
+            if (spot.intensity <= 0.0f) { continue; }
+
+            const bool point_light = spot.outer_cone >= k_pi - 0.01f;
+            if (!point_light && spot.direction.length_squared() <= 1e-8f) { continue; }
+
+            ShadowLight light;
+            light.directional = false;
+            light.cone_limited = !point_light;
+            light.position = spot.position;
+            light.direction = point_light ? Vec3{0.0f, -1.0f, 0.0f} : normalize(spot.direction);
+            light.cos_outer = point_light ? -1.0f : std::cos(spot.outer_cone);
+            light.range = spot.range;
+            light.extrusion_distance = spot.range > 0.0f
+                ? std::min(settings.extrusion_distance, std::max(1.0f, spot.range))
+                : settings.extrusion_distance;
+            light.opacity = settings.opacity;
+            shadow_lights.push_back(light);
+            ++added;
+        }
+    }
+
+    if (shadow_lights.empty()) { return; }
+    counters.shadow_lights = static_cast<std::uint32_t>(shadow_lights.size());
+
+    const std::uint32_t max_vertices = settings.max_volume_vertices;
+
+    const auto bounds_radius = [](const Aabb& bounds) noexcept {
+        return bounds.half_size().length();
+    };
+    const auto punctual_light_affects_bounds = [&](const ShadowLight& light, const Aabb& bounds) {
+        if (light.directional || !bounds.is_valid()) { return true; }
+
+        const Vec3 center = bounds.center();
+        const float radius = bounds_radius(bounds);
+        const Vec3 to_center = center - light.position;
+        const float dist_sq = to_center.length_squared();
+        if (light.range > 0.0f) {
+            const float range_with_radius = light.range + radius;
+            if (dist_sq > range_with_radius * range_with_radius) { return false; }
+        }
+        if (light.cone_limited && dist_sq > 1e-8f) {
+            const float dist = std::sqrt(dist_sq);
+            const Vec3 dir_to_center = to_center / dist;
+            const float cone_margin = std::min(1.0f, radius / std::max(dist, 1e-4f));
+            if (dot(dir_to_center, light.direction) + cone_margin < light.cos_outer) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const auto append_hull_triangle = [&](Vec3 a, Vec3 b, Vec3 c) {
+        if (shadow_planar_vertices.size() + 3u > max_vertices) { return; }
+        shadow_planar_vertices.push_back(a);
+        shadow_planar_vertices.push_back(b);
+        shadow_planar_vertices.push_back(c);
+    };
+
+    const auto append_planar_shadow = [&](const ShadowLight& light,
+                                          const std::vector<Vec3>& world_positions) {
+        constexpr float k_plane_y = 0.012f;
+        constexpr float k_epsilon = 1e-4f;
+        constexpr float k_unique_epsilon = 1e-3f;
+
+        shadow_projected_points.clear();
+        shadow_projected_points.reserve(world_positions.size());
+
+        for (const Vec3& p : world_positions) {
+            Vec3 projected{};
+            if (light.directional) {
+                if (std::abs(light.direction.y) <= k_epsilon) { continue; }
+                const float t = (0.0f - p.y) / light.direction.y;
+                if (t < 0.0f || t > light.extrusion_distance) { continue; }
+                projected = p + light.direction * t;
+            } else {
+                const Vec3 ray = p - light.position;
+                if (std::abs(ray.y) <= k_epsilon) { continue; }
+                const float t = (0.0f - light.position.y) / ray.y;
+                if (t < 1.0f) { continue; }
+                projected = light.position + ray * t;
+                if (light.range > 0.0f && (projected - light.position).length() > light.range) {
+                    continue;
+                }
+            }
+
+            if (!std::isfinite(projected.x) || !std::isfinite(projected.z)) { continue; }
+            shadow_projected_points.push_back({projected.x, projected.z});
+        }
+
+        if (shadow_projected_points.size() < 3u) { return; }
+
+        std::sort(shadow_projected_points.begin(), shadow_projected_points.end(),
+            [](const Vec2& a, const Vec2& b) {
+                if (a.x != b.x) { return a.x < b.x; }
+                return a.y < b.y;
+            });
+        shadow_projected_points.erase(
+            std::unique(shadow_projected_points.begin(), shadow_projected_points.end(),
+                [](const Vec2& a, const Vec2& b) {
+                    return std::abs(a.x - b.x) <= k_unique_epsilon
+                        && std::abs(a.y - b.y) <= k_unique_epsilon;
+                }),
+            shadow_projected_points.end());
+        if (shadow_projected_points.size() < 3u) { return; }
+
+        const auto cross2 = [](const Vec2& o, const Vec2& a, const Vec2& b) noexcept {
+            return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+        };
+
+        shadow_projected_hull.clear();
+        shadow_projected_hull.reserve(shadow_projected_points.size() * 2u);
+        for (const Vec2& p : shadow_projected_points) {
+            while (shadow_projected_hull.size() >= 2u
+                    && cross2(shadow_projected_hull[shadow_projected_hull.size() - 2u],
+                              shadow_projected_hull.back(), p) <= 0.0f) {
+                shadow_projected_hull.pop_back();
+            }
+            shadow_projected_hull.push_back(p);
+        }
+
+        const std::size_t lower_size = shadow_projected_hull.size();
+        for (std::size_t i = shadow_projected_points.size(); i-- > 0u; ) {
+            const Vec2& p = shadow_projected_points[i];
+            while (shadow_projected_hull.size() > lower_size
+                    && cross2(shadow_projected_hull[shadow_projected_hull.size() - 2u],
+                              shadow_projected_hull.back(), p) <= 0.0f) {
+                shadow_projected_hull.pop_back();
+            }
+            shadow_projected_hull.push_back(p);
+        }
+        if (!shadow_projected_hull.empty()) { shadow_projected_hull.pop_back(); }
+        if (shadow_projected_hull.size() < 3u) { return; }
+
+        Vec2 center{0.0f, 0.0f};
+        for (const Vec2& p : shadow_projected_hull) { center += p; }
+        center = center / static_cast<float>(shadow_projected_hull.size());
+        const Vec3 c{center.x, k_plane_y, center.y};
+
+        for (std::size_t i = 0; i < shadow_projected_hull.size(); ++i) {
+            const Vec2& a = shadow_projected_hull[i];
+            const Vec2& b = shadow_projected_hull[(i + 1u) % shadow_projected_hull.size()];
+            append_hull_triangle(c, Vec3{a.x, k_plane_y, a.y}, Vec3{b.x, k_plane_y, b.y});
+        }
+    };
+
+    const auto draw_shadow_batch = [&](float opacity) {
+        if (!stencil_available || shadow_volume_vertices.empty()) { return; }
+
+        glBindBuffer(GL_ARRAY_BUFFER, shadow_volume_vbo);
+        glBufferData(GL_ARRAY_BUFFER,
+            static_cast<GLsizeiptr>(shadow_volume_vertices.size() * sizeof(Vec3)),
+            shadow_volume_vertices.data(), GL_STREAM_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+        const auto draw_volume_geometry = [&]() {
+            glUseProgram(shadow_volume_program);
+            if (shadow_volume_vp_uniform >= 0) {
+                glUniformMatrix4fv(shadow_volume_vp_uniform, 1, GL_FALSE,
+                    reinterpret_cast<const float*>(&view_proj));
+            }
+            glBindVertexArray(shadow_volume_vao);
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(shadow_volume_vertices.size()));
+        };
+
+        glEnable(GL_STENCIL_TEST);
+        glStencilMask(0xFF);
+        glClearStencil(0);
+        glClear(GL_STENCIL_BUFFER_BIT);
+
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_FALSE);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glStencilFunc(GL_ALWAYS, 0, 0xFF);
+        // Carmack's reverse: closed volumes update stencil on depth fail, so
+        // camera/near-plane intersection does not erase otherwise valid masks.
+        glStencilOpSeparate(GL_BACK,  GL_KEEP, GL_INCR_WRAP, GL_KEEP);
+        glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_DECR_WRAP, GL_KEEP);
+        draw_volume_geometry();
+
+        // Visibility-biased safety net: if exact front/back counting cancels
+        // because a mesh is imperfectly closed or wound, mark pixels that have
+        // any hidden volume surface behind the scene depth. This keeps actor and
+        // crate shadows observable while the exact count still handles the
+        // normal closed-volume case.
+        glStencilMask(0x80);
+        glStencilFunc(GL_ALWAYS, 0x80, 0x80);
+        glStencilOp(GL_KEEP, GL_REPLACE, GL_KEEP);
+        draw_volume_geometry();
+
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_TRUE);
+        glStencilMask(0x00);
+        glStencilFunc(GL_NOTEQUAL, 0, 0xFF);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+        glUseProgram(shadow_overlay_program);
+        if (shadow_overlay_opacity_uniform >= 0) {
+            glUniform1f(shadow_overlay_opacity_uniform, opacity);
+        }
+        glBindVertexArray(shadow_overlay_vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        glBindVertexArray(0);
+        glUseProgram(0);
+        glDisable(GL_BLEND);
+        glDisable(GL_STENCIL_TEST);
+        glStencilMask(0xFF);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_TRUE);
+    };
+
+    const auto draw_planar_batch = [&](float opacity) {
+        if (shadow_planar_vertices.empty()) { return; }
+
+        glBindBuffer(GL_ARRAY_BUFFER, shadow_volume_vbo);
+        glBufferData(GL_ARRAY_BUFFER,
+            static_cast<GLsizeiptr>(shadow_planar_vertices.size() * sizeof(Vec3)),
+            shadow_planar_vertices.data(), GL_STREAM_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+        glDisable(GL_STENCIL_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+        glUseProgram(shadow_volume_program);
+        if (shadow_volume_vp_uniform >= 0) {
+            glUniformMatrix4fv(shadow_volume_vp_uniform, 1, GL_FALSE,
+                reinterpret_cast<const float*>(&view_proj));
+        }
+        if (shadow_volume_opacity_uniform >= 0) {
+            glUniform1f(shadow_volume_opacity_uniform, std::min(opacity * 0.62f, 0.55f));
+        }
+        glBindVertexArray(shadow_volume_vao);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(shadow_planar_vertices.size()));
+
+        glBindVertexArray(0);
+        glUseProgram(0);
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+    };
+
+    for (const ShadowLight& light : shadow_lights) {
+        shadow_volume_vertices.clear();
+        shadow_planar_vertices.clear();
+        shadow_volume_vertices.reserve(std::min<std::uint32_t>(max_vertices, 65536u));
+        shadow_planar_vertices.reserve(256u);
+        bool overflow = false;
+        std::uint32_t caster_count = 0;
+
+        const auto extrude_vertex = [&](Vec3 p) {
+            if (light.directional) {
+                return p + light.direction * light.extrusion_distance;
+            }
+            Vec3 away = p - light.position;
+            if (away.length_squared() <= 1e-8f) {
+                away = light.cone_limited ? light.direction : Vec3{0.0f, -1.0f, 0.0f};
+            }
+            return p + normalize(away) * light.extrusion_distance;
+        };
+
+        auto add_tri = [&](Vec3 a, Vec3 b, Vec3 c) {
+            if (shadow_volume_vertices.size() + 3u > max_vertices) {
+                overflow = true;
+                return;
+            }
+            shadow_volume_vertices.push_back(a);
+            shadow_volume_vertices.push_back(b);
+            shadow_volume_vertices.push_back(c);
+        };
+        auto add_side = [&](Vec3 a, Vec3 b) {
+            const Vec3 ae = extrude_vertex(a);
+            const Vec3 be = extrude_vertex(b);
+            add_tri(a, b, be);
+            add_tri(a, be, ae);
+        };
+
+        for (const PendingDraw& pd : pending_draws) {
+            if (pd.queue == RenderQueueId::Transparent) { continue; }
+            if (!pd.casts_shadow) { continue; }
+            if (!punctual_light_affects_bounds(light, pd.world_bounds)) { continue; }
+            const MeshRecord* mesh_record = mesh(pd.mesh);
+            if (mesh_record == nullptr || mesh_record->shadow_source.positions.empty()
+                    || mesh_record->shadow_source.faces.empty()) {
+                continue;
+            }
+            ++caster_count;
+
+            const auto& src = mesh_record->shadow_source;
+            const bool skinned = !pd.joint_palette.empty();
+            if (skinned && (!src.has_skin || src.joints.size() != src.positions.size()
+                    || src.weights.size() != src.positions.size())) {
+                continue;
+            }
+
+            shadow_world_positions.resize(src.positions.size());
+            for (std::size_t i = 0; i < src.positions.size(); ++i) {
+                const Vec3 local_pos = skinned
+                    ? skin_shadow_position(src.positions[i], src.joints[i], src.weights[i], pd.joint_palette)
+                    : src.positions[i];
+                shadow_world_positions[i] = transform_point(pd.transform, local_pos);
+            }
+            append_planar_shadow(light, shadow_world_positions);
+
+            shadow_face_facing.assign(src.faces.size(), 0u);
+            for (std::size_t i = 0; i < src.faces.size(); ++i) {
+                const auto& face = src.faces[i];
+                const std::uint32_t ia = face.a;
+                const std::uint32_t ib = face.b;
+                const std::uint32_t ic = face.c;
+                if (ia >= shadow_world_positions.size() || ib >= shadow_world_positions.size()
+                        || ic >= shadow_world_positions.size()) {
+                    continue;
+                }
+
+                const Vec3 a = shadow_world_positions[ia];
+                const Vec3 b = shadow_world_positions[ib];
+                const Vec3 c = shadow_world_positions[ic];
+                const Vec3 n = cross(b - a, c - a);
+                if (n.length_squared() <= 1e-10f) { continue; }
+
+                const Vec3 to_light = light.directional
+                    ? -light.direction
+                    : light.position - ((a + b + c) / 3.0f);
+                if (!light.directional && to_light.length_squared() <= 1e-8f) { continue; }
+
+                const bool facing = dot(n, to_light) > 0.0f;
+                shadow_face_facing[i] = facing ? 1u : 0u;
+                if (!facing) { continue; }
+
+                add_tri(a, b, c);
+                add_tri(extrude_vertex(a), extrude_vertex(c), extrude_vertex(b));
+                if (overflow) { break; }
+            }
+            if (overflow) { break; }
+
+            for (const auto& edge : src.edges) {
+                if (edge.face_count == 0u || edge.first.face >= shadow_face_facing.size()) { continue; }
+
+                const bool first_facing = shadow_face_facing[edge.first.face] != 0u;
+                bool second_facing = false;
+                if (edge.face_count > 1u && edge.second.face < shadow_face_facing.size()) {
+                    second_facing = shadow_face_facing[edge.second.face] != 0u;
+                }
+
+                const MeshRecord::ShadowSource::EdgeFace* side_edge = nullptr;
+                if (edge.face_count == 1u) {
+                    side_edge = first_facing ? &edge.first : nullptr;
+                } else if (first_facing != second_facing) {
+                    side_edge = first_facing ? &edge.first : &edge.second;
+                }
+                if (side_edge == nullptr) { continue; }
+                if (side_edge->a >= shadow_world_positions.size()
+                        || side_edge->b >= shadow_world_positions.size()) {
+                    continue;
+                }
+                add_side(shadow_world_positions[side_edge->a], shadow_world_positions[side_edge->b]);
+                if (overflow) { break; }
+            }
+            if (overflow) { break; }
+        }
+
+        counters.shadow_casters += caster_count;
+        counters.shadow_volume_vertices += static_cast<std::uint32_t>(
+            std::min<std::size_t>(shadow_volume_vertices.size(),
+                                  std::numeric_limits<std::uint32_t>::max()));
+        counters.shadow_planar_vertices += static_cast<std::uint32_t>(
+            std::min<std::size_t>(shadow_planar_vertices.size(),
+                                  std::numeric_limits<std::uint32_t>::max()));
+        if (overflow) { ++counters.shadow_volume_overflows; }
+        if (!shadow_volume_vertices.empty()) { ++counters.shadow_batches; }
+        draw_shadow_batch(light.opacity);
+        draw_planar_batch(light.opacity);
+    }
 }
 
 void RenderSystem::Impl::delete_mesh_gl(MeshRecord& mr) noexcept {
@@ -958,6 +1740,7 @@ Status RenderSystem::create_mesh(const MeshDesc& desc, MeshHandle& out_handle, M
     Impl::ensure_slot(impl_->meshes, out_handle.index);
     MeshRecord record;
     record.info = info;
+    record.shadow_source = build_shadow_source(desc);
 
     // Upload GPU resources when a GL context is available.
     if (impl_->gl_ready_ && !desc.vertex_data.empty()) {
@@ -1378,6 +2161,10 @@ std::vector<std::uint32_t> RenderSystem::build_view(
             pd.transform         = submissions[it.index].transform;
             pd.material_instance = submissions[it.index].material;
             pd.joint_palette     = submissions[it.index].joint_palette;
+            pd.mesh              = MeshHandle{it.mesh, impl_->mesh_pool.current_generation(it.mesh)};
+            pd.queue             = it.queue;
+            pd.world_bounds      = submissions[it.index].world_bounds;
+            pd.casts_shadow      = submissions[it.index].casts_shadow;
             impl_->pending_draws.push_back(std::move(pd));
         }
     }
@@ -1439,6 +2226,26 @@ void RenderSystem::set_post_profile(int id, const PostProcessingProfile& profile
 PostProcessingProfile RenderSystem::post_profile(int id) const noexcept {
     if (id < 0 || id >= Impl::k_max_profiles) { return {}; }
     return impl_->post_profiles[id];
+}
+
+// ============================================================
+// Stencil shadow volumes
+// ============================================================
+
+void RenderSystem::set_shadow_volume_settings(const ShadowVolumeSettings& settings) noexcept {
+    impl_->shadow_volume_settings = settings;
+    impl_->shadow_volume_settings.opacity =
+        std::clamp(impl_->shadow_volume_settings.opacity, 0.0f, 1.0f);
+    impl_->shadow_volume_settings.extrusion_distance =
+        std::max(1.0f, impl_->shadow_volume_settings.extrusion_distance);
+    impl_->shadow_volume_settings.max_volume_vertices =
+        std::max<std::uint32_t>(3u, impl_->shadow_volume_settings.max_volume_vertices);
+    impl_->shadow_volume_settings.max_shadowed_spot_lights =
+        std::min<std::uint32_t>(impl_->shadow_volume_settings.max_shadowed_spot_lights, kMaxSpotLights);
+}
+
+ShadowVolumeSettings RenderSystem::shadow_volume_settings() const noexcept {
+    return impl_->shadow_volume_settings;
 }
 
 // ============================================================
@@ -1800,6 +2607,10 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
     if (impl_->pending_draws.empty() && impl_->particle_batches_buf.empty()
             && impl_->n_debug_lines == 0) { return; }
 
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xFF);
+    glDisable(GL_STENCIL_TEST);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
 
@@ -2073,6 +2884,8 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
             glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(pd.count));
         }
     }
+
+    impl_->draw_shadow_volumes(view_proj);
 
     // ---- Particle instanced billboard draw ----
     if (!impl_->particle_batches_buf.empty()) {
@@ -2348,6 +3161,28 @@ void RenderSystem::shutdown_gl() noexcept {
     if (impl_->particle_white_tex != 0) { glDeleteTextures(1,      &impl_->particle_white_tex); impl_->particle_white_tex = 0; }
     if (impl_->debug_line_vao     != 0) { glDeleteVertexArrays(1, &impl_->debug_line_vao);      impl_->debug_line_vao     = 0; }
     if (impl_->debug_line_vbo     != 0) { glDeleteBuffers(1,      &impl_->debug_line_vbo);      impl_->debug_line_vbo     = 0; }
+    if (impl_->shadow_volume_vao  != 0) { glDeleteVertexArrays(1, &impl_->shadow_volume_vao);   impl_->shadow_volume_vao  = 0; }
+    if (impl_->shadow_volume_vbo  != 0) { glDeleteBuffers(1,      &impl_->shadow_volume_vbo);   impl_->shadow_volume_vbo  = 0; }
+    if (impl_->shadow_overlay_vao != 0) { glDeleteVertexArrays(1, &impl_->shadow_overlay_vao);  impl_->shadow_overlay_vao = 0; }
+    if (impl_->shadow_volume_program != 0) {
+        glDeleteProgram(impl_->shadow_volume_program);
+        impl_->shadow_volume_program = 0;
+        impl_->shadow_volume_vp_uniform = -1;
+        impl_->shadow_volume_opacity_uniform = -1;
+    }
+    if (impl_->shadow_overlay_program != 0) {
+        glDeleteProgram(impl_->shadow_overlay_program);
+        impl_->shadow_overlay_program = 0;
+        impl_->shadow_overlay_opacity_uniform = -1;
+    }
+    impl_->shadow_stencil_checked = false;
+    impl_->shadow_stencil_supported = false;
+    impl_->shadow_volume_vertices.clear();
+    impl_->shadow_planar_vertices.clear();
+    impl_->shadow_world_positions.clear();
+    impl_->shadow_projected_points.clear();
+    impl_->shadow_projected_hull.clear();
+    impl_->shadow_face_facing.clear();
     impl_->gl_ready_ = false;
 }
 

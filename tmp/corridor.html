@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Procedural infinite corridor — side view</title>
+<style>
+  html, body { margin:0; height:100%; background:#08090c; overflow:hidden; font-family: sans-serif; }
+  canvas { display:block; }
+  #hud {
+    position:fixed; top:10px; left:12px; color:#ddd; font-size:13px;
+    background:rgba(0,0,0,0.45); padding:6px 10px; border-radius:6px; line-height:1.6;
+  }
+  #hud b { color:#fff; }
+  #hud input[type=range]{ vertical-align:middle; }
+</style>
+</head>
+<body>
+<div id="hud">
+  Speed <b id="speedOut">6</b>
+  <input id="speedSlider" type="range" min="0" max="24" step="0.5" value="6">
+  &nbsp;|&nbsp; Tilt <input id="pitchSlider" type="range" min="0.15" max="0.6" step="0.01" value="0.34">
+  &nbsp;|&nbsp; Seed <b id="seedOut"></b>
+  <button id="reseed">New seed</button>
+</div>
+<canvas id="c"></canvas>
+<script>
+/* =========================================================================
+   PROCEDURAL INFINITE CORRIDOR — SIDE VIEW (perspective, not first person)
+   =========================================================================
+   The camera sits OUTSIDE the corridor, off to the front, elevated and
+   pitched down. The corridor runs left-to-right and scrolls horizontally
+   past the camera. Perspective is real (a pinhole projection with a depth
+   divide), so the floor recedes into the screen toward a back wall and crate
+   tops/sides foreshorten — but we're looking AT the corridor from the side,
+   not travelling down its length.
+
+   AXES
+     X  — horizontal, the infinite corridor length (this is what scrolls)
+     Y  — up, 0 = floor
+     Z  — depth into the screen; floor spans Z∈[Z_FRONT, DEPTH_Z],
+          back wall stands at Z = DEPTH_Z
+
+   RENDERERS
+     Floor  — scanline "floor casting": each screen row = one exact depth Z.
+              Within the row we walk the visible X-chunks and blit each
+              chunk's concrete texture row into its screen span. Exact
+              perspective, and handles the per-chunk (non-repeating) texture.
+     Wall   — the back plane (Z = DEPTH_Z) drawn per X-chunk as a textured
+              quad (two affine triangles, so no seams).
+     Crates — real 3D boxes: front (−Z), top (+Y) and one side face, each a
+              textured quad, painter-sorted far→near.
+
+   INFINITE + NON-REPEATING
+     Chunk index = floor(worldX / CHUNK_W). Every seed mix uses Math.imul
+     (exact 32-bit multiply) so hashing never degrades however far X grows.
+     Concrete, wall, and per-crate textures are baked once per chunk/instance
+     from that chunk's own seed — nothing tiles down the corridor.
+   ========================================================================= */
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+function resize(){ canvas.width = innerWidth; canvas.height = innerHeight; }
+resize(); addEventListener('resize', resize);
+
+/* ---------- PRNG + exact integer hash ---------- */
+function mulberry32(seed){
+  return function(){
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function hashSeed(n){
+  let h = n | 0;
+  h = Math.imul(h ^ (h >>> 16), 2246822507);
+  h = Math.imul(h ^ (h >>> 13), 3266489909);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+/* ---------- Noise ---------- */
+function makeValueNoise2D(rand, g){
+  const grid = Array.from({length:g*g}, () => rand());
+  const at = (x,y) => grid[((y%g+g)%g)*g + ((x%g+g)%g)];
+  return (x,y) => {
+    const xi=Math.floor(x), yi=Math.floor(y), xf=x-xi, yf=y-yi;
+    const sx=xf*xf*(3-2*xf), sy=yf*yf*(3-2*yf);
+    const t = at(xi,yi)*(1-sx)+at(xi+1,yi)*sx;
+    const b = at(xi,yi+1)*(1-sx)+at(xi+1,yi+1)*sx;
+    return t*(1-sy)+b*sy;
+  };
+}
+function fbm2D(fn,x,y,oct){ let tot=0,amp=0.5,fr=1,norm=0; for(let o=0;o<oct;o++){ tot+=fn(x*fr,y*fr)*amp; norm+=amp; amp*=0.5; fr*=2.3; } return tot/norm; }
+function makeValueNoise1D(rand){ const p=Array.from({length:64},()=>rand()); return x=>{ const i=Math.floor(x)%64,i2=(i+1)%64,f=x-Math.floor(x),s=f*f*(3-2*f); return p[(i+64)%64]*(1-s)+p[(i2+64)%64]*s; }; }
+
+/* ---------- world seed + HUD ---------- */
+let worldSeed = Date.now() & 0xffffffff;
+document.getElementById('seedOut').textContent = worldSeed;
+document.getElementById('reseed').onclick = () => location.reload();
+let speed = 6, pitch = 0.34;
+const speedOut = document.getElementById('speedOut');
+document.getElementById('speedSlider').oninput = e => { speed=+e.target.value; speedOut.textContent=speed; };
+document.getElementById('pitchSlider').oninput = e => { pitch=+e.target.value; };
+
+/* ---------- camera / corridor constants ---------- */
+const FOCAL   = 600;
+const CHUNK_W = 5.0;     // world units of corridor length per chunk
+const Z_FRONT = -1.5;    // floor extends toward the camera to this Z
+const DEPTH_Z = 5.0;     // back wall depth
+const WALL_H  = 3.2;
+const CAM_Y   = 3.0;     // eye height
+const CAM_Z   = -6.0;    // camera stands in front of the corridor
+const NEAR    = 0.5;
+let camX = 0;            // pans along the corridor forever
+
+function project(wx, wy, wz){
+  const sinP=Math.sin(pitch), cosP=Math.cos(pitch);
+  const dx=wx-camX, dy=wy-CAM_Y, dz=wz-CAM_Z;
+  const cy=dy*cosP+dz*sinP;
+  const cz=-dy*sinP+dz*cosP;
+  if (cz<=NEAR) return null;
+  return { x: canvas.width*0.5 + FOCAL*dx/cz, y: canvas.height*0.5 - FOCAL*cy/cz, cz };
+}
+
+/* =========================================================================
+   TEXTURE BAKERIES (cached per chunk / per crate)
+   ========================================================================= */
+const CONCRETE_W=220, CONCRETE_H=220;
+const concreteCache = new Map();
+function bakeConcrete(ci){
+  if (concreteCache.has(ci)) return concreteCache.get(ci);
+  const seed = hashSeed(hashSeed(worldSeed ^ hashSeed(Math.imul(ci,2654435761))) ^ 0xC0);
+  const rand = mulberry32(seed);
+  const off = document.createElement('canvas'); off.width=CONCRETE_W; off.height=CONCRETE_H;
+  const c = off.getContext('2d');
+  const baseL = 46 + rand()*8;
+  c.fillStyle=`hsl(35,4%,${baseL}%)`; c.fillRect(0,0,CONCRETE_W,CONCRETE_H);
+  const n=makeValueNoise2D(rand,8), step=5;
+  for(let x=0;x<CONCRETE_W;x+=step) for(let y=0;y<CONCRETE_H;y+=step){
+    const sh=(fbm2D(n,x/CONCRETE_W*5,y/CONCRETE_H*5,4)-0.5)*20;
+    c.fillStyle=`hsla(35,4%,${baseL+sh}%,0.55)`; c.fillRect(x,y,step+1,step+1);
+  }
+  for(let i=0;i<1600;i++){ const lit=rand()>0.5;
+    c.fillStyle= lit?`hsla(40,6%,${baseL+18}%,0.20)`:`hsla(220,6%,${baseL-22}%,0.22)`;
+    c.fillRect(rand()*CONCRETE_W,rand()*CONCRETE_H,1+rand()*1.2,1+rand()*1.2);
+  }
+  for(let k=0;k<2+Math.floor(rand()*3);k++){
+    let x=rand()*CONCRETE_W,y=rand()*CONCRETE_H;
+    c.strokeStyle=`hsla(30,5%,${baseL-26}%,0.5)`; c.lineWidth=0.8+rand()*0.6; c.beginPath(); c.moveTo(x,y);
+    let ang=rand()*6.28; for(let s=0;s<4+Math.floor(rand()*5);s++){ ang+=(rand()-0.5)*1.1; x+=Math.cos(ang)*12; y+=Math.sin(ang)*12; c.lineTo(x,y);} c.stroke();
+  }
+  for(let s=0;s<2+Math.floor(rand()*2);s++){
+    c.fillStyle=`hsla(35,8%,${baseL-16}%,${0.05+rand()*0.06})`;
+    c.beginPath(); c.ellipse(rand()*CONCRETE_W,rand()*CONCRETE_H,18+rand()*40,12+rand()*28,rand()*Math.PI,0,6.28); c.fill();
+  }
+  // expansion-joint groove at the far edge masks chunk-to-chunk seams
+  c.fillStyle=`hsla(30,6%,${baseL-30}%,0.7)`; c.fillRect(0,0,CONCRETE_W,2);
+  concreteCache.set(ci,off); return off;
+}
+
+const WALL_W=256, WALL_TH=200;
+const wallCache = new Map();
+function bakeWall(ci){
+  if (wallCache.has(ci)) return wallCache.get(ci);
+  const seed = hashSeed(hashSeed(worldSeed ^ hashSeed(Math.imul(ci,2654435761))) ^ 0xBEEF);
+  const rand = mulberry32(seed);
+  const off=document.createElement('canvas'); off.width=WALL_W; off.height=WALL_TH;
+  const c=off.getContext('2d');
+  const baseL=15+rand()*5;
+  c.fillStyle=`hsl(210,8%,${baseL}%)`; c.fillRect(0,0,WALL_W,WALL_TH);
+  const cols=3+Math.floor(rand()*3); let x=0; const edges=[0];
+  for(let i=0;i<cols;i++){ x+=WALL_W/cols+(rand()-0.5)*26; edges.push(Math.min(x,WALL_W)); }
+  for(let i=0;i<edges.length-1;i++){ const sh=(rand()-0.5)*4;
+    c.fillStyle=`hsl(210,8%,${baseL+sh}%)`; c.fillRect(edges[i],0,edges[i+1]-edges[i],WALL_TH);
+    c.fillStyle=`hsla(210,8%,${baseL-8}%,0.85)`; c.fillRect(edges[i]-1,0,2,WALL_TH);
+  }
+  const midY=WALL_TH*(0.42+rand()*0.16);
+  c.fillStyle=`hsla(210,8%,${baseL-8}%,0.7)`; c.fillRect(0,midY-1,WALL_W,2);
+  c.fillStyle=`hsl(210,6%,${baseL+14}%)`;
+  for(const px of edges)[midY*0.5,midY,WALL_TH*0.8].forEach(py=>{ c.beginPath(); c.arc(px,py,3,0,6.28); c.fill(); });
+  const n=makeValueNoise2D(rand,8), cw=6;
+  for(let gx=0;gx<WALL_W;gx+=cw) for(let gy=0;gy<WALL_TH;gy+=cw){
+    const v=fbm2D(n,gx/WALL_W*6,gy/WALL_TH*4,4);
+    if(v>0.58){ c.fillStyle=`hsla(22,45%,30%,${Math.min(1,(v-0.58)*3)*0.35})`; c.fillRect(gx,gy,cw+1,cw+1); }
+    else if(v<0.32){ c.fillStyle=`hsla(210,10%,5%,${(0.32-v)*0.6})`; c.fillRect(gx,gy,cw+1,cw+1); }
+  }
+  for(let p=0;p<1+Math.floor(rand()*2);p++){
+    const px=20+rand()*(WALL_W-40);
+    c.fillStyle='rgba(0,0,0,0.3)'; c.fillRect(px-4,0,16,WALL_TH);
+    c.fillStyle='#3a3f45'; c.fillRect(px,0,10,WALL_TH);
+    c.fillStyle='#565d64'; c.fillRect(px,0,3,WALL_TH);
+    for(let jy=16;jy<WALL_TH;jy+=52){ c.fillStyle='#4a5057'; c.fillRect(px-2,jy,14,6); }
+  }
+  c.fillStyle=`hsla(210,8%,${baseL-10}%,0.8)`; c.fillRect(0,0,2,WALL_TH);
+  wallCache.set(ci,off); return off;
+}
+
+const crateCache = new Map();
+function bakeCrate(seed,size){
+  if (crateCache.has(seed)) return crateCache.get(seed);
+  const rand=mulberry32(seed);
+  const front=document.createElement('canvas'); front.width=size; front.height=size;
+  const c=front.getContext('2d');
+  const hue=28+rand()*14, baseL=34+rand()*10;
+  c.fillStyle=`hsl(${hue},45%,${baseL}%)`; c.fillRect(0,0,size,size);
+  let px=0; for(let p=0,pl=3+Math.floor(rand()*2);p<pl;p++){ const w=size/pl+(rand()-0.5)*8; c.fillStyle=`hsla(${hue},40%,${baseL-12}%,0.9)`; c.fillRect(Math.max(0,px-1),0,2,size); px+=w; }
+  const grain=makeValueNoise1D(rand);
+  for(let gy=0;gy<size;gy+=2){ const sh=(grain(gy*0.15)-0.5)*18; c.fillStyle=`hsla(${hue},35%,${baseL+sh}%,0.5)`; c.fillRect(0,gy,size,1); }
+  c.fillStyle='#555b61'; const b=size*0.12;
+  [[0,0],[size-b,0],[0,size-b],[size-b,size-b]].forEach(([bx,by])=>{ c.fillRect(bx,by,b,b*0.28); c.fillRect(bx,by,b*0.28,b); });
+  for(let s=0;s<2+Math.floor(rand()*4);s++){ c.fillStyle=`rgba(0,0,0,${0.05+rand()*0.1})`; const sw=size*(0.1+rand()*0.2); c.beginPath(); c.ellipse(rand()*size,rand()*size,sw,sw*0.4,rand()*Math.PI,0,6.28); c.fill(); }
+  c.fillStyle='rgba(255,240,210,0.55)'; c.font=`bold ${size*0.18}px monospace`; c.textAlign='center'; c.fillText('#'+(seed%9999),size/2,size*0.55);
+
+  const top=document.createElement('canvas'); top.width=size; top.height=size;
+  const t=top.getContext('2d'); const topL=baseL+16;
+  t.fillStyle=`hsl(${hue},40%,${topL}%)`; t.fillRect(0,0,size,size);
+  let ty=0; for(let p=0,tpn=3+Math.floor(rand()*2);p<tpn;p++){ const h=size/tpn+(rand()-0.5)*6; t.fillStyle=`hsla(${hue},35%,${topL-10}%,0.85)`; t.fillRect(0,Math.max(0,ty-1),size,2); ty+=h; }
+  const tg=makeValueNoise1D(rand);
+  for(let gx=0;gx<size;gx+=2){ const sh=(tg(gx*0.15)-0.5)*14; t.fillStyle=`hsla(${hue},30%,${topL+sh}%,0.4)`; t.fillRect(gx,0,1,size); }
+  t.strokeStyle=`hsla(${hue},30%,${topL-20}%,0.6)`; t.lineWidth=2; t.strokeRect(1,1,size-2,size-2);
+
+  const res={front,top}; crateCache.set(seed,res); return res;
+}
+
+/* =========================================================================
+   CHUNK STREAMING (crates placed procedurally per X-chunk)
+   ========================================================================= */
+const chunkCache = new Map();
+function generateChunk(ci){
+  if (chunkCache.has(ci)) return chunkCache.get(ci);
+  const rand=mulberry32(hashSeed(worldSeed ^ hashSeed(Math.imul(ci,40503))));
+  const baseX=ci*CHUNK_W;
+  const crates=[];
+  for(let i=0,count=1+Math.floor(rand()*3);i<count;i++){
+    const wx=baseX+rand()*CHUNK_W;
+    const wz=0.6 + rand()*(DEPTH_Z-1.6);            // depth within corridor
+    const s =0.7 + rand()*0.5;                       // footprint
+    const h =Math.min(CAM_Y-0.3, s*(rand()<0.28?1.5:1.0));
+    const seed=hashSeed(Math.imul(Math.round(wx*1000),97) ^ (Math.imul(Math.round(wz*1000)+9973,43)));
+    crates.push({wx,wz,s,h,seed});
+  }
+  crates.sort((a,b)=> b.wz - a.wz);                  // far (deep) first
+  const chunk={ci,crates}; chunkCache.set(ci,chunk); return chunk;
+}
+
+function visibleChunkRange(){
+  // widest X extent we could see is at the deepest visible surface (back wall).
+  const cz = CAM_Y*Math.sin(pitch) + (DEPTH_Z-CAM_Z)*Math.cos(pitch);
+  const half = (canvas.width*0.5)*cz/FOCAL + CHUNK_W;
+  return { ciMin: Math.floor((camX-half)/CHUNK_W), ciMax: Math.floor((camX+half)/CHUNK_W) };
+}
+
+function stream(){
+  const {ciMin,ciMax} = visibleChunkRange();
+  const active=[];
+  for(let ci=ciMin;ci<=ciMax;ci++) active.push(generateChunk(ci));
+  for(const k of chunkCache.keys())    if(k<ciMin-1||k>ciMax+1) chunkCache.delete(k);
+  for(const k of concreteCache.keys()) if(k<ciMin-1||k>ciMax+1) concreteCache.delete(k);
+  for(const k of wallCache.keys())     if(k<ciMin-1||k>ciMax+1) wallCache.delete(k);
+  const live=new Set();
+  for(const ch of active) for(const cr of ch.crates) live.add(cr.seed);
+  for(const k of crateCache.keys()) if(!live.has(k)) crateCache.delete(k);
+  return {ciMin,ciMax,active};
+}
+
+/* =========================================================================
+   RENDERING PRIMITIVES
+   ========================================================================= */
+/* Affine textured triangle: maps source-tri (su,sv) -> dest-tri (dx,dy),
+   clipped to the destination triangle. Two of these tile a quad seamlessly. */
+function texTri(img, su0,sv0,su1,sv1,su2,sv2, dx0,dy0,dx1,dy1,dx2,dy2){
+  const denom = su0*(sv1-sv2)-su1*(sv0-sv2)+su2*(sv0-sv1);
+  if (Math.abs(denom) < 1e-6) return;
+  const a=(dx0*(sv1-sv2)-dx1*(sv0-sv2)+dx2*(sv0-sv1))/denom;
+  const c=(su0*(dx1-dx2)-su1*(dx0-dx2)+su2*(dx0-dx1))/denom;
+  const e=(su0*(sv1*dx2-sv2*dx1)-su1*(sv0*dx2-sv2*dx0)+su2*(sv0*dx1-sv1*dx0))/denom;
+  const b=(dy0*(sv1-sv2)-dy1*(sv0-sv2)+dy2*(sv0-sv1))/denom;
+  const d=(su0*(dy1-dy2)-su1*(dy0-dy2)+su2*(dy0-dy1))/denom;
+  const f=(su0*(sv1*dy2-sv2*dy1)-su1*(sv0*dy2-sv2*dy0)+su2*(sv0*dy1-sv1*dy0))/denom;
+  ctx.save();
+  ctx.beginPath(); ctx.moveTo(dx0,dy0); ctx.lineTo(dx1,dy1); ctx.lineTo(dx2,dy2); ctx.closePath(); ctx.clip();
+  ctx.transform(a,b,c,d,e,f);
+  ctx.drawImage(img,0,0);
+  ctx.restore();
+}
+/* Textured quad TL,TR,BR,BL (screen pts). Optional flat shade overlay on top. */
+function texQuad(img, TL,TR,BR,BL, shade){
+  const w=img.width, h=img.height;
+  texTri(img, 0,0, w,0, w,h,  TL.x,TL.y, TR.x,TR.y, BR.x,BR.y);
+  texTri(img, 0,0, w,h, 0,h,  TL.x,TL.y, BR.x,BR.y, BL.x,BL.y);
+  if (shade>0){
+    ctx.save(); ctx.beginPath();
+    ctx.moveTo(TL.x,TL.y); ctx.lineTo(TR.x,TR.y); ctx.lineTo(BR.x,BR.y); ctx.lineTo(BL.x,BL.y); ctx.closePath();
+    ctx.fillStyle=`rgba(6,8,11,${shade})`; ctx.fill(); ctx.restore();
+  }
+}
+
+/* =========================================================================
+   SCENE
+   ========================================================================= */
+function drawFloor(){
+  const W=canvas.width, H=canvas.height;
+  const sinP=Math.sin(pitch), cosP=Math.cos(pitch);
+  const horizonY = H*0.5 - FOCAL*(sinP/cosP);
+  const dzFront = Z_FRONT - CAM_Z, dzBack = DEPTH_Z - CAM_Z;
+  for(let sy=Math.max(0,Math.ceil(horizonY)+1); sy<H; sy++){
+    const k=(H*0.5-sy)/FOCAL, denom=sinP-k*cosP;
+    if(denom<=1e-4) continue;
+    const dz=CAM_Y*(k*sinP+cosP)/denom;
+    if(dz<dzFront || dz>dzBack) continue;             // only the corridor floor band
+    const cz=CAM_Y*sinP+dz*cosP;
+    const Z=dz+CAM_Z;
+    const v=Math.min(CONCRETE_H-1,(Z-Z_FRONT)/(DEPTH_Z-Z_FRONT)*CONCRETE_H);
+    // world-X visible at this row's screen edges
+    const wXL=camX+(0-W*0.5)*cz/FOCAL, wXR=camX+(W-W*0.5)*cz/FOCAL;
+    let ci=Math.floor(wXL/CHUNK_W); const ciEnd=Math.floor(wXR/CHUNK_W);
+    for(; ci<=ciEnd; ci++){
+      const cx0=ci*CHUNK_W, cx1=cx0+CHUNK_W;
+      let sxL=W*0.5+FOCAL*(cx0-camX)/cz, sxR=W*0.5+FOCAL*(cx1-camX)/cz;
+      const dL=Math.max(0,sxL), dR=Math.min(W,sxR);
+      if(dR-dL<0.5) continue;
+      const tex=bakeConcrete(ci);
+      const wxa=camX+(dL-W*0.5)*cz/FOCAL, wxb=camX+(dR-W*0.5)*cz/FOCAL;
+      const u0=(wxa-cx0)/CHUNK_W*tex.width, u1=(wxb-cx0)/CHUNK_W*tex.width;
+      ctx.drawImage(tex, u0, v, u1-u0, 1, dL, sy, dR-dL, 1);
+    }
+  }
+}
+
+function drawBackWall(active){
+  for(const ch of active){
+    const cx0=ch.ci*CHUNK_W, cx1=cx0+CHUNK_W;
+    const TL=project(cx0,WALL_H,DEPTH_Z), TR=project(cx1,WALL_H,DEPTH_Z);
+    const BR=project(cx1,0,DEPTH_Z),      BL=project(cx0,0,DEPTH_Z);
+    if(!TL||!TR||!BR||!BL) continue;
+    texQuad(bakeWall(ch.ci), TL,TR,BR,BL, 0.18);   // slight haze on the far plane
+  }
+}
+
+function drawCrates(active){
+  // gather visible crates, sort globally far(deep)->near so nearer boxes overlap correctly
+  const list=[];
+  for(const ch of active) for(const cr of ch.crates) list.push(cr);
+  list.sort((a,b)=> b.wz - a.wz);
+  for(const cr of list){
+    const hx=cr.s*0.5, hz=cr.s*0.5;
+    const x0=cr.wx-hx, x1=cr.wx+hx, z0=cr.wz-hz, z1=cr.wz+hz, y=cr.h;
+    const tex=bakeCrate(cr.seed,96);
+    // corners we need
+    const FTL=project(x0,y,z0), FTR=project(x1,y,z0), FBR=project(x1,0,z0), FBL=project(x0,0,z0); // front (z0)
+    const BTL=project(x0,y,z1), BTR=project(x1,y,z1);                                             // back-top
+    if(!FTL||!FTR||!FBR||!FBL) continue;
+
+    // TOP face (recedes from front-top edge back to z1) — draw first (deepest)
+    if(BTL&&BTR) texQuad(tex.top, BTL,BTR,FTR,FTL, 0.02);
+
+    // SIDE face — visible one depends on which side of the camera the crate is
+    if(cr.wx>=camX){                       // see left face x=x0
+      const SBL=project(x0,0,z1);
+      if(BTL&&SBL) texQuad(tex.front, BTL,FTL,FBL,SBL, 0.32);
+    } else {                               // see right face x=x1
+      const SBR=project(x1,0,z1);
+      if(BTR&&SBR) texQuad(tex.front, FTR,BTR,SBR,FBR, 0.32);
+    }
+
+    // FRONT face — nearest, drawn last
+    texQuad(tex.front, FTL,FTR,FBR,FBL, 0.05);
+  }
+}
+
+function draw(){
+  const W=canvas.width, H=canvas.height;
+  const {active}=stream();
+
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.fillStyle='#08090c'; ctx.fillRect(0,0,W,H);
+
+  drawBackWall(active);   // far plane
+  drawFloor();            // floor band in front of it
+  drawCrates(active);     // boxes on top
+
+  // horizon haze + vignette
+  const horizonY=H*0.5-FOCAL*(Math.sin(pitch)/Math.cos(pitch));
+  const haze=ctx.createLinearGradient(0,horizonY-40,0,horizonY+90);
+  haze.addColorStop(0,'rgba(8,9,12,0.75)'); haze.addColorStop(1,'rgba(8,9,12,0)');
+  ctx.fillStyle=haze; ctx.fillRect(0,Math.max(0,horizonY-40),W,150);
+  const g=ctx.createRadialGradient(W/2,H/2,H*0.2,W/2,H/2,W*0.75);
+  g.addColorStop(0,'rgba(0,0,0,0)'); g.addColorStop(1,'rgba(0,0,0,0.5)');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+
+  camX += speed*0.016;
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>

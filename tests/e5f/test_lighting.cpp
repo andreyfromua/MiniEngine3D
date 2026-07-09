@@ -75,3 +75,47 @@ TEST_CASE("set_active_camera_fov ignores zero and negative") {
     renderer.set_active_camera_fov(-1.0f);
     CHECK(renderer.active_camera_fov() == doctest::Approx(orig));
 }
+
+TEST_CASE("shadow volume settings default disabled") {
+    RenderSystem renderer;
+    const ShadowVolumeSettings settings = renderer.shadow_volume_settings();
+    CHECK(settings.enabled == false);
+    CHECK(settings.opacity == doctest::Approx(0.42f));
+    CHECK(settings.extrusion_distance == doctest::Approx(50.0f));
+    CHECK(settings.max_volume_vertices == 200000u);
+    CHECK(settings.max_shadowed_spot_lights == 4u);
+}
+
+TEST_CASE("shadow volume settings round-trip") {
+    RenderSystem renderer;
+    ShadowVolumeSettings settings;
+    settings.enabled = true;
+    settings.opacity = 0.35f;
+    settings.extrusion_distance = 80.0f;
+    settings.max_volume_vertices = 4096u;
+    settings.max_shadowed_spot_lights = 2u;
+
+    renderer.set_shadow_volume_settings(settings);
+    const ShadowVolumeSettings got = renderer.shadow_volume_settings();
+    CHECK(got.enabled == true);
+    CHECK(got.opacity == doctest::Approx(0.35f));
+    CHECK(got.extrusion_distance == doctest::Approx(80.0f));
+    CHECK(got.max_volume_vertices == 4096u);
+    CHECK(got.max_shadowed_spot_lights == 2u);
+}
+
+TEST_CASE("shadow volume settings clamp unsafe values") {
+    RenderSystem renderer;
+    ShadowVolumeSettings settings;
+    settings.opacity = 3.0f;
+    settings.extrusion_distance = -4.0f;
+    settings.max_volume_vertices = 0u;
+    settings.max_shadowed_spot_lights = kMaxSpotLights + 10u;
+
+    renderer.set_shadow_volume_settings(settings);
+    const ShadowVolumeSettings got = renderer.shadow_volume_settings();
+    CHECK(got.opacity == doctest::Approx(1.0f));
+    CHECK(got.extrusion_distance == doctest::Approx(1.0f));
+    CHECK(got.max_volume_vertices == 3u);
+    CHECK(got.max_shadowed_spot_lights == kMaxSpotLights);
+}

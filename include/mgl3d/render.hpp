@@ -465,6 +465,18 @@ struct PostProcessingProfile {
     FogSettings  fog{};
 };
 
+// Optional stencil shadow-volume pass. Disabled by default; when enabled, the
+// renderer builds finite silhouette volumes for visible triangle meshes using
+// the active directional and punctual lights, then darkens pixels marked in
+// stencil.
+struct ShadowVolumeSettings {
+    bool enabled{false};
+    float opacity{0.42f};
+    float extrusion_distance{50.0f};
+    std::uint32_t max_volume_vertices{200000u};
+    std::uint32_t max_shadowed_spot_lights{4u};
+};
+
 // ============================================================
 // Program compilation results (E5f)
 // ============================================================
@@ -517,6 +529,8 @@ struct RenderSubmission {
     Aabb world_bounds{};
     std::uint32_t layer_mask{0xFFFFFFFFu};
     bool visible{true};
+    // Allows static receiver geometry to opt out of stencil-volume casting.
+    bool casts_shadow{true};
     float depth{0.0f};  // computed during view build
     PerObjectOverride overrides{};
     std::vector<Mat4> joint_palette;  // non-empty → skinned mesh
@@ -538,6 +552,13 @@ struct RenderCounters {
     std::uint32_t debug_spheres{0};
     std::uint32_t particle_batches{0};
     std::uint32_t particle_instances{0};
+    std::uint32_t shadow_stencil_bits{0};
+    std::uint32_t shadow_lights{0};
+    std::uint32_t shadow_casters{0};
+    std::uint32_t shadow_batches{0};
+    std::uint32_t shadow_volume_vertices{0};
+    std::uint32_t shadow_planar_vertices{0};
+    std::uint32_t shadow_volume_overflows{0};
 
     void reset() noexcept { *this = RenderCounters{}; }
 };
@@ -741,6 +762,13 @@ public:
     // Profile ids match RenderViewDesc::post_profile (0–7).
     void set_post_profile(int id, const PostProcessingProfile& profile) noexcept;
     [[nodiscard]] PostProcessingProfile post_profile(int id) const noexcept;
+
+    // -- Stencil shadow volumes -------------------------------
+    // Uses visible triangle meshes and enabled directional/spot lights; skinned
+    // draws use their submitted joint palette to build CPU-side shadow positions.
+    // No mesh silhouette work is performed while disabled.
+    void set_shadow_volume_settings(const ShadowVolumeSettings& settings) noexcept;
+    [[nodiscard]] ShadowVolumeSettings shadow_volume_settings() const noexcept;
 
     // -- Active camera FOV (E5f) -----------------------------
     void  set_active_camera_fov(float fov_radians) noexcept;

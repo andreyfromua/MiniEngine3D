@@ -250,8 +250,13 @@ void ClearFrameRenderer::render(const double elapsed_seconds, const Mat4& view_p
     const float pulse = 0.5F + 0.5F * static_cast<float>(std::sin(elapsed_seconds * 1.5));
 
     glViewport(0, 0, viewport_width_, viewport_height_);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xFF);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_BLEND);
     glClearColor(clear_color_.red, clear_color_.green, clear_color_.blue, clear_color_.alpha);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);

@@ -71,6 +71,27 @@ between deterministic simulation and interpolated presentation:
 - A fixed **coordinate contract** (+X right, +Y up, +Z toward viewer, meters) is
   preserved end-to-end with no backend-specific handedness flips.
 
+### 1.5 Design Discipline
+
+The engine and its showcase applications follow the same standing rule of thumb:
+feature work must preserve separation of concerns and avoid "God object" growth.
+Systems, controllers, services, and data structures should have bounded
+responsibilities, explicit ownership, and narrow public contracts.
+
+- Apply OOP/OOD deliberately: encapsulate invariants, hide backend details behind
+  interfaces, prefer composition over inheritance, and keep lifetime ownership
+  obvious.
+- Use SOLID, dependency inversion, acyclic dependencies, RAII, and data-oriented
+  layouts where they serve clarity, performance, or testability.
+- Use GoF patterns as a vocabulary for recurring design problems, not as ceremony:
+  e.g. Strategy for selectable behavior, Facade for subsystem boundaries,
+  Factory/Builder for validated resource construction, Observer/Event Queue for
+  decoupled notifications, and State for explicit runtime modes.
+- Keep application features isolated behind focused modules. Rendering
+  submission, input handling, animation state, debug drawing, particles, lighting,
+  scene loading, and gameplay/test fixtures should not accumulate in one class or
+  translation unit.
+
 ---
 
 ## 2. Feature Systems and Their Approaches
@@ -164,10 +185,61 @@ between deterministic simulation and interpolated presentation:
 - Transitions between cycles are smoothed with **cross-fades**: the animator
   linearly blends the outgoing and incoming poses over a short fade duration and
   reports a distinct *CrossFading* state during the blend.
-- The showcase hero state machine uses this for Idle↔Run and jump transitions
-  (longer blends for locomotion, snappier for jumps), with jump-completion
-  detection that ignores the transient CrossFading state so an entering blend is
-  never mistaken for a finished jump.
+- The showcase hero state machine uses this for Idle↔Run and jump transitions:
+  locomotion blends are moderate, jump-in is short for responsive takeoff, and
+  jump-out/landing is longer so returning to Idle/Run remains visibly blended.
+  Jump-completion detection ignores the transient CrossFading state so an
+  entering blend is never mistaken for a finished jump.
+
+### 2.6.1 Locomotion, Path, and Jump Synchronization
+
+- **Problem.** Actor translation, path-follower distance, jump physics, and
+  skeletal clip playback are separate clocks unless a controller explicitly
+  synchronizes them. If the path follower advances by `dt` while the jump clip
+  plays independently, the hero can keep sliding along the path during a jump,
+  land at a different moment than the animation, and show visible foot sliding.
+- **Rule.** Each controlled actor has one authoritative locomotion owner. The
+  owner decides the desired state (`Idle`, `Run`, `JumpStart`, `Airborne`,
+  `Land`), computes the achieved movement for the fixed tick, and then drives
+  animation phase/speed from that movement or consumes animation root motion.
+  Path followers, physics, and animation must not independently apply competing
+  world translation to the same actor.
+- **Strategy boundary.** The showcase uses a `HeroLocomotionController` with
+  selectable synchronization strategies. `HeroController` owns high-level hero
+  state and clip transitions; the locomotion controller owns translation,
+  jump/path progress, and movement telemetry; concrete strategies decide how the
+  desired movement is generated.
+- **`PathDrivenSyncStrategy`.** When the path or X-axis motion is authoritative,
+  the strategy measures the actual applied horizontal distance after
+  collision/path/crate constraints and sets animation speed from
+  `actual_speed / authored_clip_speed`. Jump clips are scaled to the physics
+  flight time (`2 * jump_impulse / gravity`), and a running jump advances path
+  distance from normalized jump phase plus achieved horizontal range instead of
+  letting the follower tick freely until landing.
+- **`PathRunRootJumpSyncStrategy`.** Running remains controller/path driven:
+  root motion is disabled while the hero is grounded, so in-place run clips can
+  scale cleanly from achieved movement speed. When a jump starts, the strategy
+  temporarily enables request-clamped root motion and gives the clip an authored
+  takeoff/anticipation phase before physics applies the upward impulse. Standing
+  jumps hold physics until the measured `Jump_High` crouch point; running jumps
+  keep a shorter response delay. During the jump, gameplay translation remains
+  controller/path/physics owned; authored root translation is acknowledged only
+  for the same-direction displacement the actor body actually accepted that
+  tick. Unaccepted crouch, squash, torso lean, and lift cues remain in the
+  rendered pose, while accepted displacement cannot linger as a visual-only root
+  offset and snap away when the clip ends. Jump-down clips use the same contract
+  with scaled vertical descent, consuming the authored root channel while moving
+  the actor body to the measured landing height. The jump animation plays at
+  authored speed, and airborne facing uses the locked takeoff direction rather
+  than per-frame root-delta sign to avoid X/-X flicker. After landing, the
+  strategy disables root motion again. The animator's request-clamped extraction
+  preserves unconsumed selected-root pose instead of replacing it with identity,
+  because imported skeletons may encode model-to-skeleton orientation and action
+  pose on that joint.
+- **Runtime selection.** The showcase exposes an ImGui control to switch between
+  strategies at runtime. Switching strategies also switches the animator's
+  root-motion policy so disabled strategies do not continue producing movement
+  requests.
 
 ### 2.7 Paths & Curves
 
@@ -252,6 +324,10 @@ between deterministic simulation and interpolated presentation:
 - **Data-driven scenes** — a `game.cfg` scene registry plus per-scene JSON
   manifests describe cameras, lights, entities, paths, particle sources, and
   tiling; the engine code configures *how* to load, the data files decide *what*.
+- **OOP/OOD design discipline** — separation of concerns is mandatory across
+  engine and app code; use established software architecture principles and GoF
+  patterns when they make ownership, dependency direction, or behavior selection
+  clearer.
 - **Build-enforced architecture** — public headers compile without private
   include paths, the module graph is acyclic, and optional modules do zero work
   when disabled.

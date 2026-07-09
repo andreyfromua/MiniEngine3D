@@ -247,6 +247,9 @@ public:
 
     // -- Root motion  (§11.5) ------------------------------------------
 
+    void set_root_motion_policy(AnimatorHandle handle,
+                                RootMotionPolicy policy,
+                                std::uint32_t root_joint_index = 0) noexcept;
     void acknowledge_root_motion(const RootMotionAck& ack) noexcept;
     [[nodiscard]] RootMotionResult root_motion(AnimatorHandle handle) const noexcept;
 

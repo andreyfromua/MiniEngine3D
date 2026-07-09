@@ -97,6 +97,9 @@ struct SceneManifest {
     // columns at the seam meet instead of leaving a gap. 0 = butt-join at bounds.
     float segment_overlap{0.0f};
 
+    // Spawn procedural obstacle crates along the route (blocks the hero).
+    bool  spawn_crates{false};
+
     std::unordered_map<std::string, ModelHandle> assets;   // name → handle
     std::unordered_map<std::string, PathHandle>  paths;    // name → handle
 

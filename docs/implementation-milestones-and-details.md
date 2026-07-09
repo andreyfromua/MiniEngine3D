@@ -65,11 +65,39 @@ axis labels; wall-clock FPS diagnostics; arrow-key input isolation from the UI.
 - **Never pause a skinned animator** — the joint palette is only computed while
   playing, so a paused animator falls back to rest pose and corrupts the mesh.
   Stationary heroes loop the Idle clip instead.
-- Cross-fade durations in the showcase: locomotion ≈ 0.18 s, jumps ≈ 0.10 s.
+- Cross-fade durations in the showcase: locomotion ≈ 0.18 s, jump-in ≈ 0.08 s,
+  jump-out/landing ≈ 0.22 s.
 - Jump-completion detection ignores the transient **CrossFading** state and ends
   on clip completion (`normalized ≥ 0.999`).
 - Clips are resolved by **authored name**, never by index (order differs per
   model).
+- Hero locomotion and animation are synchronized by `HeroLocomotionController`,
+  a Strategy-pattern owner for controlled-hero translation. The current failure
+  mode it prevents is letting the path follower advance by fixed `dt` while the
+  jump/run clips advance independently, which allows path motion during a jump
+  with no relationship to takeoff, apex, landing, foot contacts, or clip phase.
+- **Path-driven strategy:** measure the movement actually applied after
+  path/collision/crate constraints, derive run playback speed from
+  `actual_speed / authored_run_speed`, derive jump playback speed from physics
+  flight time (`2 * jump_impulse / gravity`), and advance running-jump path
+  distance from normalized jump phase plus achieved horizontal range.
+- **Path-run/root-jump strategy:** keep root motion disabled for grounded
+  idle/run so in-place run clips follow controller/path movement, then enable
+  request-clamped root motion only while the hero is jumping. Jump gameplay
+  displacement stays controller/path/physics owned, while authored root
+  translation is acknowledged only where it matches same-direction movement
+  accepted by the actor body. Recorded offsets that physics did not accept
+  remain visible in the pose, but accepted displacement is removed from the root
+  pose so it does not snap away after the clip ends. Jump-down consumes the
+  authored root channel while scaling the actor body's vertical descent to the
+  measured ledge height. Vertical jump height remains physics-owned. The jump
+  clip plays at authored speed, and airborne facing uses the locked takeoff
+  direction rather than per-frame root-delta sign. Request-clamped extraction
+  preserves unconsumed selected-root pose rather than forcing identity, because
+  imported skeletons may store coordinate-basis correction and action pose there.
+- The animation panel exposes a runtime **Motion Sync** selector so the showcase
+  can switch between `PathDrivenSyncStrategy` and `PathRunRootJumpSyncStrategy`
+  without restarting the scene.
 
 ### Particles
 - Fire = 4 layered emitters (core / body / outer mantle / embers); smoke = 2
@@ -102,8 +130,9 @@ axis labels; wall-clock FPS diagnostics; arrow-key input isolation from the UI.
 
 - **Point lights** are shaded through the spot path (functional); a dedicated
   point-light falloff/UI is optional. ⬜
-- **Jump root motion** — jumps are animation-only; no added world-space
-  vertical/forward arc. ⬜
+- **Hero locomotion/animation sync validation** — the strategy-based controller
+  and runtime UI switch are implemented; remaining work is asset validation and
+  visual tuning for authored root-motion clips versus in-place clips. 🟡
 - **Corridor mesh optimization** — an artifact-safe decimation of the
   over-tessellated castle mesh is pending (planar decimate broke UVs/normals at
   10°; needs a conservative angle or normal-preserving pass). ⬜

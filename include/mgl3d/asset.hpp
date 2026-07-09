@@ -114,6 +114,13 @@ struct ModelPrimitive {
     MaterialInstanceHandle material_instance;
     std::int32_t node_index{-1};
     Aabb bounds;
+
+    struct SkinVertex {
+        Vec3 position{};
+        Vec4 joints{};
+        Vec4 weights{1.0f, 0.0f, 0.0f, 0.0f};
+    };
+    std::vector<SkinVertex> skin_vertices;
 };
 
 // Embedded camera  (§10.2, KHR_lights_punctual N/A here).

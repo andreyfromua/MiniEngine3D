@@ -26,6 +26,7 @@ constexpr float k_obstacle_restitution = 0.32f;
 constexpr float k_obstacle_slide_damping = 0.55f;
 constexpr float k_obstacle_vertical_damping = 0.35f;
 constexpr float k_obstacle_rest_speed = 2.0f;
+constexpr float k_wood_embed_depth = k_half_thickness * 0.7f;
 constexpr int k_max_obstacle_bounces = 3;
 
 [[nodiscard]] Vec3 horizontal_normalized(Vec3 v) noexcept {
@@ -147,6 +148,17 @@ void ShurikenProjectileSystem::settle_on_surface(Projectile& p, float surface_y)
     p.position.y = p.rest_surface_y + vertical_half_extent_for_tilt(p.tilt);
 }
 
+void ShurikenProjectileSystem::stick_to_obstacle(Projectile& p,
+                                                 Vec3 normal,
+                                                 const Aabb& box) noexcept {
+    p.stuck = true;
+    p.touched_surface = true;
+    p.velocity = Vec3::zero();
+    p.angular_velocity = 0.0f;
+    p.collision_cooldown = 0.0f;
+    p.position = pushed_out_of_box(p.position, normal, box) - normal * k_wood_embed_depth;
+}
+
 void ShurikenProjectileSystem::initialize(EngineServices& services) {
     ensure_resources(services);
 }
@@ -171,6 +183,11 @@ void ShurikenProjectileSystem::update(float dt, const CrateObstacleSystem& crate
 
         p.age += dt;
         p.collision_cooldown = std::max(0.0f, p.collision_cooldown - dt);
+
+        if (p.stuck) {
+            if (p.age >= k_lifetime) { p.active = false; }
+            continue;
+        }
 
         if (p.resting) {
             p.rest_age += dt;
@@ -211,6 +228,12 @@ void ShurikenProjectileSystem::update(float dt, const CrateObstacleSystem& crate
                     crate.world_bounds.expanded(k_obstacle_collision_radius);
                 const Vec3 normal =
                     collision_normal_from_box(previous, p.position, expanded);
+
+                if (crate.surface == CrateObstacleSystem::SurfaceKind::Wood) {
+                    stick_to_obstacle(p, normal, crate.world_bounds);
+                    break;
+                }
+
                 p.position = pushed_out_of_box(p.position, normal, expanded);
                 p.collision_cooldown = k_obstacle_collision_cooldown;
 

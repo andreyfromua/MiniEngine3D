@@ -193,12 +193,14 @@ void HeroController::setup(SceneManifest& manifest, EngineServices& services) {
     run_clip_index_ = -1;
     jump_clip_index_ = -1;
     running_jump_clip_index_ = -1;
+    running_flip_clip_index_ = -1;
     jump_down_clip_index_ = -1;
     idle_clip_index_ = -1;
     frisbee_throw_right_clip_index_ = -1;
     frisbee_throw_left_clip_index_ = -1;
     active_throw_clip_index_ = -1;
     root_parent_node_index_ = -1;
+    jump_flip_active_ = false;
 
     if (primary_entity_idx_ < 0) {
         locomotion_.set_controlled_entity(controlled_entity_idx_, services, animator_);
@@ -215,6 +217,7 @@ void HeroController::setup(SceneManifest& manifest, EngineServices& services) {
     run_clip_index_ = clip_index_by_name("Run");
     jump_clip_index_ = clip_index_by_name("Jump_High");
     running_jump_clip_index_ = clip_index_by_name("RunningJump");
+    running_flip_clip_index_ = clip_index_by_name("RunningFlip");
     jump_down_clip_index_ = clip_index_by_name("JumpDown");
     idle_clip_index_ = clip_index_by_name("Idle");
     frisbee_throw_right_clip_index_ = clip_index_by_name("FrisbeeThrowRight");
@@ -305,6 +308,7 @@ void HeroController::teardown(EngineServices& services) noexcept {
 
 void HeroController::reset_motion(CrateObstacleSystem& crates) noexcept {
     locomotion_.reset(crates);
+    jump_flip_active_ = false;
 }
 
 void HeroController::update_motion(const FixedUpdateContext& ctx,
@@ -353,6 +357,8 @@ void HeroController::update_animation_state(const FixedUpdateContext& ctx,
     constexpr float k_locomotion_fade = 0.18f;
     constexpr float k_jump_in_fade = 0.08f;
     constexpr float k_jump_out_fade = 0.22f;
+    constexpr float k_flip_in_fade = 0.08f;
+    constexpr float k_flip_out_fade = 0.30f;
     constexpr float k_drop_in_fade = 0.08f;
     constexpr float k_drop_out_fade = 0.25f;
     constexpr float k_throw_out_fade = 0.16f;
@@ -362,6 +368,23 @@ void HeroController::update_animation_state(const FixedUpdateContext& ctx,
     auto set_runtime_speed = [&](float speed) {
         anim_speed_ = clamp(speed, 0.1f, 4.0f);
         services.animators().set_speed(animator_, anim_speed_);
+    };
+    auto start_air_flip = [&]() {
+        if (jump_flip_active_ || running_flip_clip_index_ < 0) { return false; }
+
+        const float duration = services.animators().clip_duration(
+            anim_clips_[static_cast<std::size_t>(running_flip_clip_index_)]);
+        const float remaining =
+            std::max(0.12f, motion.jump_flight_time - motion.jump_elapsed);
+        if (duration > 0.0f) {
+            set_runtime_speed(duration / remaining);
+        } else {
+            set_runtime_speed(1.0f);
+        }
+        fade_to_clip(running_flip_clip_index_, LoopMode::Once, k_flip_in_fade, services);
+        hero_anim_state_ = AnimState::Jumping;
+        jump_flip_active_ = true;
+        return true;
     };
 
     if (motion.drop_started && jump_down_clip_index_ >= 0
@@ -375,6 +398,7 @@ void HeroController::update_animation_state(const FixedUpdateContext& ctx,
         }
         fade_to_clip(jump_down_clip_index_, LoopMode::Once, k_drop_in_fade, services);
         hero_anim_state_ = AnimState::Dropping;
+        jump_flip_active_ = false;
     } else if (hero_anim_state_ == AnimState::Dropping) {
         const bool drop_done =
             !motion.drop_active && motion.grounded && motion.drop_elapsed > 0.05f;
@@ -395,20 +419,37 @@ void HeroController::update_animation_state(const FixedUpdateContext& ctx,
         }
         fade_to_clip(jump_variant, LoopMode::Once, k_jump_in_fade, services);
         hero_anim_state_ = AnimState::Jumping;
+        jump_flip_active_ = false;
+    } else if (motion.air_bounce_started && motion.jump_active && start_air_flip()) {
     } else if (hero_anim_state_ == AnimState::Jumping) {
         (void)ctx;
         auto& anim = services.animators();
+        if (motion.air_bounce_started
+                && motion.jump_active
+                && start_air_flip()) {}
+
         const AnimatorState st = anim.state(animator_);
+        const AnimatorPhase phase = anim.phase(animator_);
         const bool clip_done = st != AnimatorState::CrossFading
             && ((st != AnimatorState::Playing)
-                || anim.phase(animator_).normalized >= 0.999f);
-        const bool jump_done = (!motion.jump_active && motion.grounded && motion.jump_elapsed > 0.12f)
-            || clip_done;
+                || phase.normalized >= 0.999f);
+        const bool landed = !motion.jump_active && motion.grounded && motion.jump_elapsed > 0.12f;
+        const bool jump_done = landed || (!jump_flip_active_ && clip_done);
         if (jump_done) {
-            set_runtime_speed(is_moving ? motion.animation_speed_scale : 1.0f);
-            fade_to_clip(is_moving ? run_clip_index_ : idle_clip_index_,
-                LoopMode::Loop, k_jump_out_fade, services);
-            hero_anim_state_ = is_moving ? AnimState::Running : AnimState::Idle;
+            const bool flip_landed = jump_flip_active_ && landed;
+            set_runtime_speed(flip_landed
+                ? 1.0f
+                : (is_moving ? motion.animation_speed_scale : 1.0f));
+            const int target_clip = flip_landed
+                ? idle_clip_index_
+                : (is_moving ? run_clip_index_ : idle_clip_index_);
+            if (active_clip_index_ != target_clip) {
+                const float fade = flip_landed ? k_flip_out_fade : k_jump_out_fade;
+                fade_to_clip(target_clip, LoopMode::Loop, fade, services);
+            }
+            hero_anim_state_ =
+                target_clip == run_clip_index_ ? AnimState::Running : AnimState::Idle;
+            jump_flip_active_ = false;
         }
     } else if (hero_anim_state_ == AnimState::Throwing) {
         auto& anim = services.animators();
@@ -441,17 +482,20 @@ void HeroController::update_animation_state(const FixedUpdateContext& ctx,
                 LoopMode::Loop, k_throw_out_fade, services);
             hero_anim_state_ = is_moving ? AnimState::Running : AnimState::Idle;
             active_throw_clip_index_ = -1;
+            jump_flip_active_ = false;
         }
     } else if (is_moving) {
         set_runtime_speed(motion.animation_speed_scale);
         if (hero_anim_state_ != AnimState::Running) {
             fade_to_clip(run_clip_index_, LoopMode::Loop, k_locomotion_fade, services);
             hero_anim_state_ = AnimState::Running;
+            jump_flip_active_ = false;
         }
     } else if (hero_anim_state_ != AnimState::Idle) {
         set_runtime_speed(1.0f);
         fade_to_clip(idle_clip_index_, LoopMode::Loop, k_locomotion_fade, services);
         hero_anim_state_ = AnimState::Idle;
+        jump_flip_active_ = false;
     }
 }
 

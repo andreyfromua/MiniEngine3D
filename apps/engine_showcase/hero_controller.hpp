@@ -126,6 +126,7 @@ private:
     int run_clip_index_{-1};
     int jump_clip_index_{-1};
     int running_jump_clip_index_{-1};
+    int running_flip_clip_index_{-1};
     int jump_down_clip_index_{-1};
     int idle_clip_index_{-1};
     int frisbee_throw_right_clip_index_{-1};
@@ -139,6 +140,7 @@ private:
     mgl3d::SocketHandle left_hand_socket_{};
     bool has_right_hand_socket_{false};
     bool has_left_hand_socket_{false};
+    bool jump_flip_active_{false};
     bool next_throw_left_{false};
     bool active_throw_from_left_{false};
     bool throw_release_pending_{false};

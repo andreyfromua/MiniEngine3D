@@ -1,8 +1,10 @@
 #include "crate_obstacle_system.hpp"
+#include "crate_digit_glyphs.hpp"
 
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <random>
 
@@ -22,6 +24,8 @@ struct CrateTypeSpec {
     int label;
     float height_scale;
 };
+
+constexpr float k_crate_top_footprint_scale = 1.48f;
 
 constexpr std::array<CrateTypeSpec, 4> k_crate_types{{
     {1, 0.25f},  // knee high
@@ -60,43 +64,22 @@ void draw_vector(RenderSystem& renderer, Vec3 start, Vec3 end, Color color) {
     renderer.submit_debug_line(end, base - side * (head_len * 0.45f), color);
 }
 
-void push_digit_vertex(MeshDesc& md, Vec3 p, Vec2 uv) {
+void push_marker_vertex(MeshDesc& md, Vec3 p, Vec2 uv) {
     const float v[5] = {p.x, p.y, p.z, uv.x, uv.y};
     md.vertex_data.insert(md.vertex_data.end(), v, v + 5);
     ++md.vertex_count;
 }
 
-void push_digit_rect(MeshDesc& md, float x0, float y0, float x1, float y1) {
+void push_marker_rect(MeshDesc& md, float x0, float y0, float x1, float y1) {
     const std::uint32_t base = md.vertex_count;
-    push_digit_vertex(md, {x0, y0, 0.0f}, {0.0f, 0.0f});
-    push_digit_vertex(md, {x1, y0, 0.0f}, {1.0f, 0.0f});
-    push_digit_vertex(md, {x1, y1, 0.0f}, {1.0f, 1.0f});
-    push_digit_vertex(md, {x0, y1, 0.0f}, {0.0f, 1.0f});
+    push_marker_vertex(md, {x0, y0, 0.0f}, {0.0f, 0.0f});
+    push_marker_vertex(md, {x1, y0, 0.0f}, {1.0f, 0.0f});
+    push_marker_vertex(md, {x1, y1, 0.0f}, {1.0f, 1.0f});
+    push_marker_vertex(md, {x0, y1, 0.0f}, {0.0f, 1.0f});
     md.indices.insert(md.indices.end(), {
         base + 0U, base + 1U, base + 2U,
         base + 0U, base + 2U, base + 3U,
     });
-}
-
-void push_digit_segment(MeshDesc& md, int segment) {
-    constexpr float t = 0.115f;
-    constexpr float x_left = -0.34f;
-    constexpr float x_right = 0.34f;
-    constexpr float y_top = 0.43f;
-    constexpr float y_mid = 0.0f;
-    constexpr float y_bottom = -0.43f;
-    constexpr float inset = 0.04f;
-
-    switch (segment) {
-    case 0: push_digit_rect(md, x_left, y_top - t, x_right, y_top); break;
-    case 1: push_digit_rect(md, x_left, y_mid + inset, x_left + t, y_top - inset); break;
-    case 2: push_digit_rect(md, x_right - t, y_mid + inset, x_right, y_top - inset); break;
-    case 3: push_digit_rect(md, x_left, y_mid - t * 0.5f, x_right, y_mid + t * 0.5f); break;
-    case 4: push_digit_rect(md, x_left, y_bottom + inset, x_left + t, y_mid - inset); break;
-    case 5: push_digit_rect(md, x_right - t, y_bottom + inset, x_right, y_mid - inset); break;
-    case 6: push_digit_rect(md, x_left, y_bottom, x_right, y_bottom + t); break;
-    default: break;
-    }
 }
 
 [[nodiscard]] Mat4 crate_marker_face_transform(int face) noexcept {
@@ -130,7 +113,7 @@ void CrateObstacleSystem::setup(const SceneManifest& manifest,
         MeshInfo info;
         (void)services.render().create_mesh(make_unit_cube(), mesh_, info);
     }
-    ensure_grey_material(services);
+    ensure_crate_materials(services);
     ensure_marker_resources(services);
     if (!mesh_.is_valid()) { return; }
 
@@ -324,7 +307,9 @@ void CrateObstacleSystem::submit(std::vector<RenderSubmission>& submissions) con
     for (const Crate& c : crates_) {
         RenderSubmission sub;
         sub.mesh = mesh_;
-        sub.material = material_;
+        sub.material = c.surface == SurfaceKind::Wood
+            ? wood_material_
+            : concrete_material_;
         sub.transform = c.transform;
         sub.world_bounds = c.world_bounds;
         sub.visible = true;
@@ -334,14 +319,14 @@ void CrateObstacleSystem::submit(std::vector<RenderSubmission>& submissions) con
 
         const std::size_t marker_index = static_cast<std::size_t>(
             std::clamp(c.type_label, 1, 4) - 1);
-        if (!marker_material_.is_valid() || !marker_meshes_[marker_index].is_valid()) {
+        if (!marker_mesh_.is_valid() || !marker_materials_[marker_index].is_valid()) {
             continue;
         }
 
         for (int face = 0; face < 4; ++face) {
             RenderSubmission marker;
-            marker.mesh = marker_meshes_[marker_index];
-            marker.material = marker_material_;
+            marker.mesh = marker_mesh_;
+            marker.material = marker_materials_[marker_index];
             marker.transform = c.transform * crate_marker_face_transform(face);
             marker.world_bounds = c.world_bounds.expanded(0.04f);
             marker.visible = true;
@@ -417,6 +402,7 @@ void CrateObstacleSystem::generate_tile(int tile_index, float offset) {
     std::uniform_real_distribution<float> u01(0.0f, 1.0f);
     std::uniform_int_distribution<int> type_dist(
         0, static_cast<int>(k_crate_types.size()) - 1);
+    std::bernoulli_distribution wood_dist(0.5);
 
     const float seg_center = tile_center_x_ + offset;
     const float half_span = tile_length_ * 0.5f - 0.6f;
@@ -426,24 +412,33 @@ void CrateObstacleSystem::generate_tile(int tile_index, float offset) {
         if (std::abs(x) < clearance) { continue; }
 
         const CrateTypeSpec& type = k_crate_types[static_cast<std::size_t>(type_dist(rng))];
-        const float wx = min_footprint + u01(rng) * (max_footprint - min_footprint);
-        const float wz = min_footprint + u01(rng) * (max_footprint - min_footprint);
+        const float wx = (min_footprint + u01(rng) * (max_footprint - min_footprint))
+                       * k_crate_top_footprint_scale;
+        const float wz = (min_footprint + u01(rng) * (max_footprint - min_footprint))
+                       * k_crate_top_footprint_scale;
         const float h = type.height_scale * H;
         const float th = u01(rng) * k_two_pi;
-        add_crate(x, wx, h, wz, th, type.label);
+        const SurfaceKind surface = wood_dist(rng)
+            ? SurfaceKind::Wood
+            : SurfaceKind::Concrete;
+        add_crate(x, wx, h, wz, th, type.label, surface);
     }
 }
 
-void CrateObstacleSystem::ensure_grey_material(EngineServices& services) {
-    if (material_.is_valid()) { return; }
+void CrateObstacleSystem::ensure_crate_materials(EngineServices& services) {
+    if (concrete_material_.is_valid() && wood_material_.is_valid()) { return; }
 
     RenderSystem& render = services.render();
-    if (!material_base_.is_valid()) {
+    auto ensure_material = [&](Color base_color,
+                               float roughness,
+                               MaterialHandle& base,
+                               MaterialInstanceHandle& instance) {
+        if (instance.is_valid()) { return; }
         MaterialDesc md;
         md.package = render.find_package_by_name("mgl3d.standard");
         md.parameters.push_back(MaterialParamBinding{
             "u_base_color_factor",
-            ShaderParamValue::make_color(Color{0.42f, 0.42f, 0.42f, 1.0f})
+            ShaderParamValue::make_color(base_color)
         });
         md.parameters.push_back(MaterialParamBinding{
             "u_metallic_factor",
@@ -451,28 +446,41 @@ void CrateObstacleSystem::ensure_grey_material(EngineServices& services) {
         });
         md.parameters.push_back(MaterialParamBinding{
             "u_roughness_factor",
-            ShaderParamValue::make_scalar(1.0f)
+            ShaderParamValue::make_scalar(roughness)
         });
-        if (!md.package.is_valid() || !render.create_material(md, material_base_)) {
-            material_ = services.assets().fallback_material_instance();
+        if (!base.is_valid() && (!md.package.is_valid() || !render.create_material(md, base))) {
+            instance = services.assets().fallback_material_instance();
             return;
         }
-    }
 
-    MaterialInstanceDesc mid;
-    mid.base = material_base_;
-    if (!render.create_material_instance(mid, material_)) {
-        material_ = services.assets().fallback_material_instance();
-    }
+        MaterialInstanceDesc mid;
+        mid.base = base;
+        if (!render.create_material_instance(mid, instance)) {
+            instance = services.assets().fallback_material_instance();
+        }
+    };
+
+    ensure_material(Color{0.42f, 0.42f, 0.42f, 1.0f},
+                    1.0f,
+                    concrete_material_base_,
+                    concrete_material_);
+    ensure_material(Color{0.82f, 0.58f, 0.23f, 1.0f},
+                    0.94f,   // near-matte wood: keeps specular highlights subdued
+                    wood_material_base_,
+                    wood_material_);
 }
 
 void CrateObstacleSystem::ensure_marker_resources(EngineServices& services) {
     RenderSystem& render = services.render();
-    for (std::size_t i = 0; i < marker_meshes_.size(); ++i) {
-        if (marker_meshes_[i].is_valid()) { continue; }
+    if (!marker_mesh_.is_valid()) {
         MeshInfo info;
-        (void)render.create_mesh(
-            make_digit_marker_mesh(static_cast<int>(i) + 1), marker_meshes_[i], info);
+        (void)render.create_mesh(make_marker_quad_mesh(), marker_mesh_, info);
+    }
+
+    for (std::size_t i = 0; i < digit_textures_.size(); ++i) {
+        if (digit_textures_[i].is_valid()) { continue; }
+        TextureDesc texture = make_digit_marker_texture(static_cast<int>(i) + 1);
+        (void)render.create_texture(texture, digit_textures_[i]);
     }
 
     if (!marker_material_base_.is_valid()) {
@@ -480,22 +488,39 @@ void CrateObstacleSystem::ensure_marker_resources(EngineServices& services) {
         md.package = render.find_package_by_name("mgl3d.unlit");
         md.override_pipeline = true;
         md.pipeline.unlit = true;
+        md.pipeline.queue = RenderQueueId::Masked;
+        md.pipeline.alpha_mode = AlphaMode::Mask;
         md.pipeline.cull = CullMode::None;
         md.parameters.push_back(MaterialParamBinding{
             "u_base_color_factor",
-            ShaderParamValue::make_color(Color{0.015f, 0.015f, 0.015f, 1.0f})
+            ShaderParamValue::make_color(Color::white())
+        });
+        md.parameters.push_back(MaterialParamBinding{
+            "u_alpha_mode",
+            ShaderParamValue::make_int(1)
+        });
+        md.parameters.push_back(MaterialParamBinding{
+            "u_alpha_cutoff",
+            ShaderParamValue::make_scalar(0.5f)
         });
         if (!md.package.is_valid() || !render.create_material(md, marker_material_base_)) {
-            marker_material_ = {};
+            marker_materials_ = {};
             return;
         }
     }
 
-    if (!marker_material_.is_valid()) {
+    for (std::size_t i = 0; i < marker_materials_.size(); ++i) {
+        if (marker_materials_[i].is_valid() || !digit_textures_[i].is_valid()) {
+            continue;
+        }
         MaterialInstanceDesc mid;
         mid.base = marker_material_base_;
-        if (!render.create_material_instance(mid, marker_material_)) {
-            marker_material_ = {};
+        mid.texture_overrides.push_back(MaterialTextureBinding{
+            "u_base_color_tex",
+            digit_textures_[i]
+        });
+        if (!render.create_material_instance(mid, marker_materials_[i])) {
+            marker_materials_[i] = {};
         }
     }
 }
@@ -505,12 +530,14 @@ void CrateObstacleSystem::add_crate(float cx,
                                     float h,
                                     float wz,
                                     float theta,
-                                    int type_label) {
+                                    int type_label,
+                                    SurfaceKind surface) {
     Crate c;
     const Mat4 model = make_translation({cx, h * 0.5f, 0.0f})
                      * make_rotation_y(theta)
                      * make_scale({wx, h, wz});
     c.transform = model;
+    c.surface = surface;
     c.type_label = type_label;
     c.center_x = cx;
 
@@ -563,7 +590,7 @@ MeshDesc CrateObstacleSystem::make_unit_cube() const {
     return md;
 }
 
-MeshDesc CrateObstacleSystem::make_digit_marker_mesh(int digit) const {
+MeshDesc CrateObstacleSystem::make_marker_quad_mesh() const {
     MeshDesc md;
     md.topology = PrimitiveTopology::Triangles;
     md.layout.attributes = {
@@ -572,36 +599,41 @@ MeshDesc CrateObstacleSystem::make_digit_marker_mesh(int digit) const {
     };
     md.layout.stride_floats = 5;
 
-    const int* segments = nullptr;
-    int segment_count = 0;
-    static constexpr int k_digit_1[] = {2, 5};
-    static constexpr int k_digit_2[] = {0, 2, 3, 4, 6};
-    static constexpr int k_digit_3[] = {0, 2, 3, 5, 6};
-    static constexpr int k_digit_4[] = {1, 2, 3, 5};
-
-    switch (digit) {
-    case 1:
-        segments = k_digit_1;
-        segment_count = static_cast<int>(std::size(k_digit_1));
-        break;
-    case 2:
-        segments = k_digit_2;
-        segment_count = static_cast<int>(std::size(k_digit_2));
-        break;
-    case 3:
-        segments = k_digit_3;
-        segment_count = static_cast<int>(std::size(k_digit_3));
-        break;
-    default:
-        segments = k_digit_4;
-        segment_count = static_cast<int>(std::size(k_digit_4));
-        break;
-    }
-
-    for (int i = 0; i < segment_count; ++i) {
-        push_digit_segment(md, segments[i]);
-    }
-
+    push_marker_rect(md, -0.5f, -0.5f, 0.5f, 0.5f);
     md.bounds = Aabb{{-0.5f, -0.5f, -0.01f}, {0.5f, 0.5f, 0.01f}};
     return md;
+}
+
+TextureDesc CrateObstacleSystem::make_digit_marker_texture(int digit) const {
+    // The crate marker is a hi-res Japanese kanji numeral (一 二 三 四) baked from
+    // a font into an embedded alpha glyph, expanded to dark ink over transparent.
+    // Same path on every platform (native and WebGL2).
+    const std::size_t gi = static_cast<std::size_t>(std::clamp(digit, 1, 4) - 1);
+    const auto& glyph = k_crate_digit_glyphs[gi];
+    const int k_size = k_crate_glyph_size;
+
+    TextureDesc td;
+    td.width = k_size;
+    td.height = k_size;
+    td.format = TextureFormat::RGBA8;
+    td.generate_mips = true;
+    td.srgb = true;
+    td.pixels.assign(static_cast<std::size_t>(k_size * k_size * 4), 0U);
+
+    // The glyph is stored top-down (row 0 = top), but the marker samples with the
+    // texture origin at the bottom, so copy rows flipped vertically — otherwise
+    // the numerals render upside down.
+    for (int y = 0; y < k_size; ++y) {
+        const int src_row = (k_size - 1 - y) * k_size;
+        const int dst_row = y * k_size;
+        for (int x = 0; x < k_size; ++x) {
+            const std::size_t idx = static_cast<std::size_t>((dst_row + x) * 4);
+            td.pixels[idx + 0] = 6U;
+            td.pixels[idx + 1] = 6U;
+            td.pixels[idx + 2] = 6U;
+            td.pixels[idx + 3] = glyph[static_cast<std::size_t>(src_row + x)];
+        }
+    }
+
+    return td;
 }

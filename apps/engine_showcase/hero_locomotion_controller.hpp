@@ -21,6 +21,7 @@ struct HeroLocomotionTelemetry {
     bool blocked{false};
     bool grounded{true};
     bool jump_started{false};
+    bool air_bounce_started{false};
     bool jump_active{false};
     bool drop_started{false};
     bool drop_active{false};
@@ -47,7 +48,9 @@ public:
         float vertical_velocity{0.0f};
         bool grounded{true};
         bool jump_active{false};
+        bool air_bounce_used{false};
         float jump_elapsed{0.0f};
+        float jump_flight_duration{0.0f};
         float jump_takeoff_delay_remaining{0.0f};
         float jump_ground_base{0.0f};
         float jump_path_start_distance{0.0f};
@@ -126,7 +129,7 @@ private:
     [[nodiscard]] const SyncStrategy& active_strategy() const noexcept;
 
     Runtime runtime_;
-    HeroLocomotionSyncMode mode_{HeroLocomotionSyncMode::PathDriven};
+    HeroLocomotionSyncMode mode_{HeroLocomotionSyncMode::PathRunRootJump};
     std::unique_ptr<SyncStrategy> path_driven_;
     std::unique_ptr<SyncStrategy> path_run_root_jump_;
     HeroLocomotionTelemetry last_;

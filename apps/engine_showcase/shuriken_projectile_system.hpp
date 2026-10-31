@@ -35,12 +35,14 @@ private:
         float collision_cooldown{0.0f};
         int obstacle_bounces{0};
         bool touched_surface{false};
+        bool stuck{false};
         bool resting{false};
         bool active{true};
     };
 
     void ensure_resources(EngineServices& services);
     static void settle_on_surface(Projectile& projectile, float surface_y) noexcept;
+    static void stick_to_obstacle(Projectile& projectile, Vec3 normal, const Aabb& box) noexcept;
     [[nodiscard]] MeshDesc make_shuriken_mesh() const;
 
     MeshHandle mesh_{};

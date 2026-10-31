@@ -356,3 +356,34 @@ TEST_CASE("Stale acknowledgement (wrong tick) is ignored") {
     // The desired should still be set from the update
     CHECK(rm2.desired_translation.x == doctest::Approx(desired.x).epsilon(1e-4f));
 }
+
+TEST_CASE("Duplicate acknowledgement for the same root motion tick is ignored") {
+    AnimatorSystem sys;
+    SkeletonHandle skel = sys.register_skeleton(make_skin());
+    AnimClipHandle clip = make_moving_clip(sys, skel);
+    AnimatorHandle h    = sys.create_animator(skel);
+
+    sys.set_root_motion_policy(h, RootMotionPolicy::RequestClamped, 0);
+    sys.play(h, {clip, LoopMode::Loop});
+    sys.update(0.5f);
+
+    RootMotionResult rm = sys.root_motion(h);
+    CHECK(rm.has_request);
+
+    RootMotionAck ack;
+    ack.animator = h;
+    ack.tick_sequence = rm.tick_sequence;
+    ack.achieved_translation = rm.desired_translation;
+    ack.achieved_rotation = rm.desired_rotation;
+    sys.acknowledge_root_motion(ack);
+
+    const JointTransform once = sys.joint_local_transform(h, 0);
+    CHECK(!sys.root_motion(h).has_request);
+
+    sys.acknowledge_root_motion(ack);
+
+    const JointTransform twice = sys.joint_local_transform(h, 0);
+    CHECK(twice.translation.x == doctest::Approx(once.translation.x).epsilon(1e-4f));
+    CHECK(twice.translation.y == doctest::Approx(once.translation.y).epsilon(1e-4f));
+    CHECK(twice.translation.z == doctest::Approx(once.translation.z).epsilon(1e-4f));
+}

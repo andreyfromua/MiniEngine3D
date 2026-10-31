@@ -7,28 +7,41 @@ using namespace mgl3d;
 
 namespace {
 
-constexpr float k_move_speed = 6.0f;
-constexpr float k_authored_run_speed = 6.0f;
-constexpr float k_gravity = 16.0f;
-constexpr float k_jump_impulse = 6.0f;
-constexpr float k_root_standing_jump_takeoff_delay = 0.375f;
-constexpr float k_root_running_jump_takeoff_delay = 0.16f;
-constexpr float k_ledge_drop_min_height = 0.05f;
-constexpr float k_drop_landing_epsilon = 0.01f;
-constexpr float k_min_authored_drop_height = 0.001f;
-constexpr float k_motion_ack_epsilon = 1e-5f;
 constexpr float k_yaw_plus_x = k_half_pi;
 constexpr float k_yaw_minus_x = -k_half_pi;
 
-[[nodiscard]] float jump_flight_time() noexcept {
-    return (2.0f * k_jump_impulse) / k_gravity;
-}
+struct LocomotionTuning final {
+    static constexpr float move_speed = 6.0f;
+    static constexpr float authored_run_speed = 6.0f;
+    static constexpr float gravity = 16.0f;
+    static constexpr float jump_impulse = 6.0f;
+    static constexpr float air_bounce_impulse = jump_impulse * 1.25f;
+    static constexpr float air_bounce_max_velocity = jump_impulse * 1.75f;
+    static constexpr float root_standing_jump_takeoff_delay = 0.375f;
+    static constexpr float root_running_jump_takeoff_delay = 0.16f;
+    static constexpr float ledge_drop_min_height = 0.05f;
+    static constexpr float drop_landing_epsilon = 0.01f;
+    static constexpr float min_authored_drop_height = 0.001f;
+    static constexpr float motion_ack_epsilon = 1e-5f;
 
-[[nodiscard]] float root_jump_takeoff_delay(int input_direction) noexcept {
-    return input_direction == 0
-        ? k_root_standing_jump_takeoff_delay
-        : k_root_running_jump_takeoff_delay;
-}
+    [[nodiscard]] static float jump_flight_time(float upward_velocity) noexcept {
+        return (2.0f * std::max(0.0f, upward_velocity)) / gravity;
+    }
+
+    [[nodiscard]] static float jump_flight_time() noexcept {
+        return jump_flight_time(jump_impulse);
+    }
+
+    [[nodiscard]] static float root_jump_takeoff_delay(int input_direction) noexcept {
+        return input_direction == 0
+            ? root_standing_jump_takeoff_delay
+            : root_running_jump_takeoff_delay;
+    }
+
+    [[nodiscard]] static float jump_gameplay_speed(float speed, int direction) noexcept {
+        return direction == 0 ? 0.0f : speed;
+    }
+};
 
 [[nodiscard]] Mat4 local_transform_matrix(Vec3 t, Quat r, Vec3 s) noexcept {
     Mat4 m = quat_to_mat4(r);
@@ -89,8 +102,8 @@ constexpr float k_yaw_minus_x = -k_half_pi;
 }
 
 [[nodiscard]] float same_direction_component(float desired, float accepted) noexcept {
-    if (std::abs(desired) <= k_motion_ack_epsilon
-            || std::abs(accepted) <= k_motion_ack_epsilon
+    if (std::abs(desired) <= LocomotionTuning::motion_ack_epsilon
+            || std::abs(accepted) <= LocomotionTuning::motion_ack_epsilon
             || desired * accepted <= 0.0f) {
         return 0.0f;
     }
@@ -135,7 +148,7 @@ constexpr float k_yaw_minus_x = -k_half_pi;
 
 [[nodiscard]] float animation_speed_for(float actual_horizontal_speed) noexcept {
     if (actual_horizontal_speed <= 0.01f) { return 1.0f; }
-    return clamp(actual_horizontal_speed / k_authored_run_speed, 0.25f, 2.0f);
+    return clamp(actual_horizontal_speed / LocomotionTuning::authored_run_speed, 0.25f, 2.0f);
 }
 
 [[nodiscard]] float clamped_distance(PathSystem& paths, PathHandle path, float distance) noexcept {
@@ -150,10 +163,46 @@ void pause_follower_if_needed(PathSystem& paths, FollowerHandle follower) noexce
     }
 }
 
-void set_root_motion_active(HeroLocomotionController::Runtime& runtime,
-                            EngineServices& services,
-                            AnimatorHandle animator,
-                            bool active) noexcept {
+class RootMotionCoordinator final {
+public:
+    struct DropMotionStep {
+        bool root_motion_requested{false};
+    };
+
+    struct RootJumpRequest {
+        RootMotionResult motion{};
+        bool visual_active{false};
+        bool animator_valid{false};
+    };
+
+    static void set_active(HeroLocomotionController::Runtime& runtime,
+                           EngineServices& services,
+                           AnimatorHandle animator,
+                           bool active) noexcept;
+    [[nodiscard]] static RootJumpRequest prepare_jump(
+        HeroLocomotionController::Runtime& runtime,
+        const HeroLocomotionController::UpdateContext& ctx,
+        bool jump_started,
+        HeroLocomotionTelemetry& out) noexcept;
+    static void acknowledge_jump(
+        const HeroLocomotionController::Runtime& runtime,
+        const HeroLocomotionController::UpdateContext& ctx,
+        const SceneEntityInstance& inst,
+        const LocalTransform& actor,
+        Vec3 old_position,
+        const RootJumpRequest& request) noexcept;
+    [[nodiscard]] static DropMotionStep apply_drop_motion(
+        HeroLocomotionController::Runtime& runtime,
+        const HeroLocomotionController::UpdateContext& ctx,
+        const SceneEntityInstance& inst,
+        LocalTransform& lt,
+        float dt) noexcept;
+};
+
+void RootMotionCoordinator::set_active(HeroLocomotionController::Runtime& runtime,
+                                       EngineServices& services,
+                                       AnimatorHandle animator,
+                                       bool active) noexcept {
     if (runtime.root_motion_active == active) { return; }
 
     auto& animators = services.animators();
@@ -166,18 +215,41 @@ void set_root_motion_active(HeroLocomotionController::Runtime& runtime,
     }
 }
 
-[[nodiscard]] float jump_gameplay_speed(float speed, int direction) noexcept {
-    return direction == 0 ? 0.0f : speed;
-}
+class JumpPhysicsModel final {
+public:
+    static bool begin_jump_if_requested(HeroLocomotionController::Runtime& runtime,
+                                        const InputSnapshot& snap,
+                                        float path_distance,
+                                        float path_speed,
+                                        int direction,
+                                        float takeoff_delay,
+                                        float ground_base,
+                                        HeroLocomotionTelemetry& out) noexcept;
+    static bool apply_air_bounce_if_requested(HeroLocomotionController::Runtime& runtime,
+                                              const InputSnapshot& snap,
+                                              float path_distance,
+                                              HeroLocomotionTelemetry& out) noexcept;
+    static bool begin_drop_from_ledge(HeroLocomotionController::Runtime& runtime,
+                                      float start_y,
+                                      float target_ground,
+                                      HeroLocomotionTelemetry& out) noexcept;
+    static void integrate_vertical(HeroLocomotionController::Runtime& runtime,
+                                   float dt) noexcept;
+    static void land_on_ground(HeroLocomotionController::Runtime& runtime,
+                               float ground) noexcept;
+    [[nodiscard]] static float accelerated_drop_y(
+        const HeroLocomotionController::Runtime& runtime) noexcept;
+};
 
-bool begin_jump_if_requested(HeroLocomotionController::Runtime& runtime,
-                             const InputSnapshot& snap,
-                             float path_distance,
-                             float path_speed,
-                             int direction,
-                             float takeoff_delay,
-                             float ground_base,
-                             HeroLocomotionTelemetry& out) noexcept {
+bool JumpPhysicsModel::begin_jump_if_requested(
+    HeroLocomotionController::Runtime& runtime,
+    const InputSnapshot& snap,
+    float path_distance,
+    float path_speed,
+    int direction,
+    float takeoff_delay,
+    float ground_base,
+    HeroLocomotionTelemetry& out) noexcept {
     if (!snap.key_pressed(KeyCode::Up) || !runtime.grounded || runtime.jump_active
             || runtime.drop_active) {
         return false;
@@ -186,11 +258,14 @@ bool begin_jump_if_requested(HeroLocomotionController::Runtime& runtime,
     runtime.jump_takeoff_delay_remaining = std::max(0.0f, takeoff_delay);
     runtime.vertical_velocity = runtime.jump_takeoff_delay_remaining > 0.0f
         ? 0.0f
-        : k_jump_impulse;
+        : LocomotionTuning::jump_impulse;
     runtime.vertical_offset = std::max(runtime.vertical_offset, 0.0f);
     runtime.grounded = false;
     runtime.jump_active = true;
+    runtime.air_bounce_used = false;
     runtime.jump_elapsed = 0.0f;
+    runtime.jump_flight_duration =
+        LocomotionTuning::jump_flight_time(LocomotionTuning::jump_impulse);
     runtime.jump_path_start_distance = path_distance;
     runtime.jump_path_speed = path_speed;
     runtime.jump_ground_base = ground_base;
@@ -200,14 +275,47 @@ bool begin_jump_if_requested(HeroLocomotionController::Runtime& runtime,
     return true;
 }
 
-bool begin_drop_from_ledge(HeroLocomotionController::Runtime& runtime,
-                           float start_y,
-                           float target_ground,
-                           HeroLocomotionTelemetry& out) noexcept {
+bool JumpPhysicsModel::apply_air_bounce_if_requested(
+    HeroLocomotionController::Runtime& runtime,
+    const InputSnapshot& snap,
+    float path_distance,
+    HeroLocomotionTelemetry& out) noexcept {
+    if (!snap.key_pressed(KeyCode::Up)
+            || !runtime.jump_active
+            || runtime.grounded
+            || runtime.drop_active
+            || runtime.air_bounce_used
+            || runtime.jump_takeoff_delay_remaining > 0.0f) {
+        return false;
+    }
+    if (runtime.vertical_offset <= 0.02f && runtime.vertical_velocity <= 0.0f) {
+        return false;
+    }
+
+    const float upward_velocity =
+        std::max(runtime.vertical_velocity, 0.0f) + LocomotionTuning::air_bounce_impulse;
+    runtime.vertical_velocity =
+        std::min(upward_velocity, LocomotionTuning::air_bounce_max_velocity);
+    runtime.vertical_offset = std::max(runtime.vertical_offset, 0.0f);
+    runtime.jump_elapsed = 0.0f;
+    runtime.jump_flight_duration =
+        LocomotionTuning::jump_flight_time(runtime.vertical_velocity);
+    runtime.jump_path_start_distance = path_distance;
+    runtime.air_bounce_used = true;
+    runtime.grounded = false;
+    out.air_bounce_started = true;
+    return true;
+}
+
+bool JumpPhysicsModel::begin_drop_from_ledge(
+    HeroLocomotionController::Runtime& runtime,
+    float start_y,
+    float target_ground,
+    HeroLocomotionTelemetry& out) noexcept {
     if (runtime.drop_active || runtime.jump_active || !runtime.grounded) {
         return false;
     }
-    if (start_y <= target_ground + k_ledge_drop_min_height) {
+    if (start_y <= target_ground + LocomotionTuning::ledge_drop_min_height) {
         return false;
     }
 
@@ -217,7 +325,8 @@ bool begin_drop_from_ledge(HeroLocomotionController::Runtime& runtime,
     runtime.drop_start_y = start_y;
     runtime.drop_target_ground = target_ground;
     runtime.drop_height = start_y - target_ground;
-    runtime.drop_motion_scale = runtime.drop_authored_height > k_min_authored_drop_height
+    runtime.drop_motion_scale =
+        runtime.drop_authored_height > LocomotionTuning::min_authored_drop_height
         ? runtime.drop_height / runtime.drop_authored_height
         : 1.0f;
     runtime.drop_motion_scale = std::max(runtime.drop_motion_scale, 0.0f);
@@ -234,7 +343,8 @@ bool begin_drop_from_ledge(HeroLocomotionController::Runtime& runtime,
     return true;
 }
 
-void integrate_vertical(HeroLocomotionController::Runtime& runtime, float dt) noexcept {
+void JumpPhysicsModel::integrate_vertical(HeroLocomotionController::Runtime& runtime,
+                                          float dt) noexcept {
     if (!runtime.jump_active && runtime.grounded && runtime.vertical_offset <= 0.0f) {
         runtime.vertical_offset = 0.0f;
         runtime.vertical_velocity = 0.0f;
@@ -254,10 +364,10 @@ void integrate_vertical(HeroLocomotionController::Runtime& runtime, float dt) no
         if (runtime.jump_takeoff_delay_remaining > 0.0f || dt <= 0.0f) {
             return;
         }
-        runtime.vertical_velocity = k_jump_impulse;
+        runtime.vertical_velocity = LocomotionTuning::jump_impulse;
     }
 
-    runtime.vertical_velocity -= k_gravity * dt;
+    runtime.vertical_velocity -= LocomotionTuning::gravity * dt;
     runtime.vertical_offset += runtime.vertical_velocity * dt;
     runtime.jump_elapsed += dt;
     runtime.grounded = false;
@@ -268,10 +378,13 @@ void integrate_vertical(HeroLocomotionController::Runtime& runtime, float dt) no
         runtime.jump_takeoff_delay_remaining = 0.0f;
         runtime.grounded = true;
         runtime.jump_active = false;
+        runtime.air_bounce_used = false;
+        runtime.jump_flight_duration = LocomotionTuning::jump_flight_time();
     }
 }
 
-void land_on_ground(HeroLocomotionController::Runtime& runtime, float ground) noexcept {
+void JumpPhysicsModel::land_on_ground(HeroLocomotionController::Runtime& runtime,
+                                      float ground) noexcept {
     runtime.vertical_offset = 0.0f;
     runtime.vertical_velocity = 0.0f;
     runtime.jump_takeoff_delay_remaining = 0.0f;
@@ -284,12 +397,16 @@ void land_on_ground(HeroLocomotionController::Runtime& runtime, float ground) no
     runtime.drop_motion_scale = 1.0f;
     runtime.grounded = true;
     runtime.jump_active = false;
+    runtime.air_bounce_used = false;
+    runtime.jump_flight_duration = LocomotionTuning::jump_flight_time();
 }
 
-[[nodiscard]] float accelerated_drop_y(
+float JumpPhysicsModel::accelerated_drop_y(
     const HeroLocomotionController::Runtime& runtime) noexcept {
     const float height = std::max(0.0f, runtime.drop_start_y - runtime.drop_target_ground);
-    if (height <= k_min_authored_drop_height) { return runtime.drop_target_ground; }
+    if (height <= LocomotionTuning::min_authored_drop_height) {
+        return runtime.drop_target_ground;
+    }
 
     const float duration = std::max(runtime.drop_duration, 0.1f);
     const float elapsed = clamp(runtime.drop_elapsed, 0.0f, duration);
@@ -298,15 +415,60 @@ void land_on_ground(HeroLocomotionController::Runtime& runtime, float ground) no
     return std::max(y, runtime.drop_target_ground);
 }
 
-struct DropMotionStep {
-    bool root_motion_requested{false};
-};
+RootMotionCoordinator::RootJumpRequest RootMotionCoordinator::prepare_jump(
+    HeroLocomotionController::Runtime& runtime,
+    const HeroLocomotionController::UpdateContext& ctx,
+    bool jump_started,
+    HeroLocomotionTelemetry& out) noexcept {
+    if (jump_started || (runtime.jump_active && !runtime.root_motion_active)) {
+        set_active(runtime, ctx.services, ctx.animator, true);
+    }
 
-DropMotionStep apply_drop_motion(HeroLocomotionController::Runtime& runtime,
-                                 const HeroLocomotionController::UpdateContext& ctx,
-                                 const SceneEntityInstance& inst,
-                                 LocalTransform& lt,
-                                 float dt) noexcept {
+    RootJumpRequest request;
+    request.visual_active = runtime.root_motion_active
+        && (runtime.jump_active || jump_started);
+    auto& anim = ctx.services.animators();
+    request.animator_valid = anim.animator_valid(ctx.animator);
+    if (request.visual_active && request.animator_valid) {
+        request.motion = anim.root_motion(ctx.animator);
+        out.root_motion_requested = request.motion.has_request;
+    }
+    return request;
+}
+
+void RootMotionCoordinator::acknowledge_jump(
+    const HeroLocomotionController::Runtime& runtime,
+    const HeroLocomotionController::UpdateContext& ctx,
+    const SceneEntityInstance& inst,
+    const LocalTransform& actor,
+    Vec3 old_position,
+    const RootJumpRequest& request) noexcept {
+    if (!request.visual_active || !request.motion.has_request || !request.animator_valid) {
+        return;
+    }
+
+    RootMotionAck ack;
+    ack.animator = ctx.animator;
+    ack.tick_sequence = request.motion.tick_sequence;
+    // The actor/collision body owns world movement. Normal root jumps keep
+    // unaccepted authored offsets visible. The air-bounce flip is
+    // physics-driven for translation, but its authored root rotation remains
+    // visible so the character can flip forward.
+    ack.achieved_translation = runtime.air_bounce_used
+        ? request.motion.desired_translation
+        : root_translation_accepted_by_actor(
+            inst, ctx.services, actor, actor.translation - old_position,
+            request.motion.desired_translation);
+    ack.achieved_rotation = Quat::identity();
+    ctx.services.animators().acknowledge_root_motion(ack);
+}
+
+RootMotionCoordinator::DropMotionStep RootMotionCoordinator::apply_drop_motion(
+    HeroLocomotionController::Runtime& runtime,
+    const HeroLocomotionController::UpdateContext& ctx,
+    const SceneEntityInstance& inst,
+    LocalTransform& lt,
+    float dt) noexcept {
     DropMotionStep step;
     if (!runtime.drop_active) { return step; }
 
@@ -316,7 +478,7 @@ DropMotionStep apply_drop_motion(HeroLocomotionController::Runtime& runtime,
     const bool animator_valid = anim.animator_valid(ctx.animator);
     if (animator_valid) {
         if (!runtime.root_motion_active) {
-            set_root_motion_active(runtime, ctx.services, ctx.animator, true);
+            set_active(runtime, ctx.services, ctx.animator, true);
         } else {
             const RootMotionResult rm = anim.root_motion(ctx.animator);
             step.root_motion_requested = rm.has_request;
@@ -353,12 +515,13 @@ DropMotionStep apply_drop_motion(HeroLocomotionController::Runtime& runtime,
         }
     }
 
-    const float physics_y = accelerated_drop_y(runtime);
+    const float physics_y = JumpPhysicsModel::accelerated_drop_y(runtime);
     if (physics_y < lt.translation.y) {
         lt.translation.y = physics_y;
     }
 
-    if (lt.translation.y <= runtime.drop_target_ground + k_drop_landing_epsilon) {
+    if (lt.translation.y
+            <= runtime.drop_target_ground + LocomotionTuning::drop_landing_epsilon) {
         lt.translation.y = runtime.drop_target_ground;
         runtime.drop_landed = true;
         runtime.grounded = true;
@@ -367,16 +530,23 @@ DropMotionStep apply_drop_motion(HeroLocomotionController::Runtime& runtime,
     }
 
     if (runtime.drop_elapsed >= std::max(0.2f, runtime.drop_duration)) {
-        land_on_ground(runtime, runtime.drop_target_ground);
+        JumpPhysicsModel::land_on_ground(runtime, runtime.drop_target_ground);
         lt.translation.y = runtime.drop_target_ground;
-        set_root_motion_active(runtime, ctx.services, ctx.animator, false);
+        set_active(runtime, ctx.services, ctx.animator, false);
     }
     return step;
 }
 
-void update_follow_camera(HeroLocomotionController::Runtime& runtime,
-                          OrbitCamera& camera,
-                          Vec3 hero_pos) noexcept {
+class CameraFollowController final {
+public:
+    static void sync(HeroLocomotionController::Runtime& runtime,
+                     OrbitCamera& camera,
+                     Vec3 hero_pos) noexcept;
+};
+
+void CameraFollowController::sync(HeroLocomotionController::Runtime& runtime,
+                                  OrbitCamera& camera,
+                                  Vec3 hero_pos) noexcept {
     if (runtime.follow_valid) {
         camera.target = camera.target + (hero_pos - runtime.follow_prev);
     }
@@ -384,17 +554,28 @@ void update_follow_camera(HeroLocomotionController::Runtime& runtime,
     runtime.follow_valid = true;
 }
 
-void fill_common_telemetry(HeroLocomotionController::Runtime& runtime,
-                           HeroLocomotionTelemetry& out,
-                           Vec3 old_pos,
-                           Vec3 new_pos,
-                           float dt) noexcept {
+class TelemetryReporter final {
+public:
+    static void fill_common(HeroLocomotionController::Runtime& runtime,
+                            HeroLocomotionTelemetry& out,
+                            Vec3 old_pos,
+                            Vec3 new_pos,
+                            float dt) noexcept;
+};
+
+void TelemetryReporter::fill_common(HeroLocomotionController::Runtime& runtime,
+                                    HeroLocomotionTelemetry& out,
+                                    Vec3 old_pos,
+                                    Vec3 new_pos,
+                                    float dt) noexcept {
     out.valid = true;
     out.grounded = runtime.grounded;
     out.jump_active = runtime.jump_active;
     out.drop_active = runtime.drop_active;
     out.jump_elapsed = runtime.jump_elapsed;
-    out.jump_flight_time = jump_flight_time();
+    out.jump_flight_time = runtime.jump_flight_duration > 0.0f
+        ? runtime.jump_flight_duration
+        : LocomotionTuning::jump_flight_time();
     out.drop_elapsed = runtime.drop_elapsed;
     out.drop_duration = runtime.drop_duration;
     out.drop_height = runtime.drop_height;
@@ -409,6 +590,53 @@ void fill_common_telemetry(HeroLocomotionController::Runtime& runtime,
         : 0.0f;
     out.moving = out.actual_horizontal_speed > 0.01f && !out.blocked;
     out.animation_speed_scale = animation_speed_for(out.actual_horizontal_speed);
+}
+
+struct ControlledActorFrame final {
+    SceneEntityInstance* inst{nullptr};
+    LocalTransform transform{};
+    Vec3 old_position{};
+    bool has_follower{false};
+
+    [[nodiscard]] bool valid() const noexcept { return inst != nullptr; }
+};
+
+class ControlledActorAccess final {
+public:
+    [[nodiscard]] static ControlledActorFrame load(
+        HeroLocomotionController::Runtime& runtime,
+        const HeroLocomotionController::UpdateContext& ctx) noexcept;
+    static void commit_transform(HeroLocomotionController::Runtime& runtime,
+                                 const HeroLocomotionController::UpdateContext& ctx,
+                                 const ControlledActorFrame& actor) noexcept;
+};
+
+ControlledActorFrame ControlledActorAccess::load(
+    HeroLocomotionController::Runtime& runtime,
+    const HeroLocomotionController::UpdateContext& ctx) noexcept {
+    ControlledActorFrame actor;
+    if (runtime.controlled_entity_idx < 0) { return actor; }
+
+    auto& scene = ctx.services.scene();
+    auto& paths = ctx.services.paths();
+    auto& inst = ctx.manifest.entities[static_cast<std::size_t>(runtime.controlled_entity_idx)];
+    if (!scene.entity_valid(inst.entity_root)) { return actor; }
+
+    actor.inst = &inst;
+    actor.transform = scene.local_transform(inst.entity_root);
+    actor.old_position = actor.transform.translation;
+    actor.has_follower = paths.follower_valid(inst.follower)
+        && paths.path_valid(inst.follower_path);
+    return actor;
+}
+
+void ControlledActorAccess::commit_transform(
+    HeroLocomotionController::Runtime& runtime,
+    const HeroLocomotionController::UpdateContext& ctx,
+    const ControlledActorFrame& actor) noexcept {
+    if (!actor.valid()) { return; }
+    ctx.services.scene().set_local_transform(actor.inst->entity_root, actor.transform);
+    CameraFollowController::sync(runtime, ctx.camera, actor.transform.translation);
 }
 
 }  // namespace
@@ -433,27 +661,25 @@ public:
     }
 
     void on_enter(Runtime& runtime, EngineServices& services, AnimatorHandle animator) override {
-        set_root_motion_active(runtime, services, animator, false);
+        RootMotionCoordinator::set_active(runtime, services, animator, false);
     }
 
     [[nodiscard]] HeroLocomotionTelemetry update(Runtime& runtime,
                                                  const UpdateContext& ctx) override {
         HeroLocomotionTelemetry out;
-        if (runtime.controlled_entity_idx < 0) { return out; }
 
         auto& paths = ctx.services.paths();
-        auto& scene = ctx.services.scene();
-        auto& inst = ctx.manifest.entities[static_cast<std::size_t>(runtime.controlled_entity_idx)];
-        if (!scene.entity_valid(inst.entity_root)) { return out; }
+        ControlledActorFrame actor = ControlledActorAccess::load(runtime, ctx);
+        if (!actor.valid()) { return out; }
+        auto& inst = *actor.inst;
+        LocalTransform& lt = actor.transform;
+        const Vec3 old_pos = actor.old_position;
+        const bool has_follower = actor.has_follower;
 
         const float dt = static_cast<float>(ctx.fixed.delta_seconds);
         const int direction = input_direction(ctx.input);
         if (direction != 0) { runtime.last_move_direction = direction; }
 
-        LocalTransform lt = scene.local_transform(inst.entity_root);
-        const Vec3 old_pos = lt.translation;
-        const bool has_follower = paths.follower_valid(inst.follower)
-            && paths.path_valid(inst.follower_path);
         float current_world_y = lt.translation.y;
 
         if (has_follower) {
@@ -463,14 +689,17 @@ public:
                 paths.sample_by_distance(inst.follower_path, current_distance);
             const float current_ground = std::max(current_sample.position.y, 0.0f);
             const bool was_jump_active = runtime.jump_active;
-            begin_jump_if_requested(
+            (void)JumpPhysicsModel::apply_air_bounce_if_requested(
+                runtime, ctx.input, current_distance, out);
+            JumpPhysicsModel::begin_jump_if_requested(
                 runtime, ctx.input, current_distance, inst.follower_speed,
                 direction, 0.0f, current_ground, out);
-            integrate_vertical(runtime, dt);
+            JumpPhysicsModel::integrate_vertical(runtime, dt);
 
             float next_distance = current_distance;
             if (was_jump_active || out.jump_started || runtime.jump_active) {
-                const float phase_time = std::min(runtime.jump_elapsed, jump_flight_time());
+                const float phase_time =
+                    std::min(runtime.jump_elapsed, runtime.jump_flight_duration);
                 next_distance = runtime.jump_path_start_distance
                     + static_cast<float>(runtime.jump_direction)
                     * runtime.jump_path_speed
@@ -495,12 +724,15 @@ public:
             const CrateObstacleSystem::GroundProbeSet current_probes =
                 ctx.crates.ground_probes_at(lt.translation.x, probe_direction, current_world_y);
             const float current_ground = current_probes.support_ground;
-            begin_jump_if_requested(
-                runtime, ctx.input, 0.0f, k_move_speed,
+            (void)JumpPhysicsModel::apply_air_bounce_if_requested(
+                runtime, ctx.input, 0.0f, out);
+            JumpPhysicsModel::begin_jump_if_requested(
+                runtime, ctx.input, 0.0f, LocomotionTuning::move_speed,
                 direction, 0.0f, current_ground, out);
 
             if (direction != 0) {
-                const float step = static_cast<float>(direction) * k_move_speed * dt;
+                const float step =
+                    static_cast<float>(direction) * LocomotionTuning::move_speed * dt;
                 const float new_x = lt.translation.x + step;
                 if (ctx.crates.blocks_at(new_x, current_world_y)) {
                     ctx.crates.set_blocked(true);
@@ -521,41 +753,44 @@ public:
                 ? runtime.jump_ground_base
                 : next_support_ground;
             if (!runtime.jump_active && !runtime.drop_active && runtime.grounded
-                    && current_ground > next_leading_ground + k_ledge_drop_min_height) {
-                (void)begin_drop_from_ledge(runtime, current_world_y, next_leading_ground, out);
+                    && current_ground
+                        > next_leading_ground + LocomotionTuning::ledge_drop_min_height) {
+                (void)JumpPhysicsModel::begin_drop_from_ledge(
+                    runtime, current_world_y, next_leading_ground, out);
             }
 
             if (runtime.drop_active) {
-                const DropMotionStep drop =
-                    apply_drop_motion(runtime, ctx, inst, lt, dt);
+                const RootMotionCoordinator::DropMotionStep drop =
+                    RootMotionCoordinator::apply_drop_motion(runtime, ctx, inst, lt, dt);
                 out.root_motion_requested =
                     out.root_motion_requested || drop.root_motion_requested;
             } else {
                 const float ground = runtime.jump_active
                     ? runtime.jump_ground_base
                     : next_ground;
-                integrate_vertical(runtime, dt);
+                JumpPhysicsModel::integrate_vertical(runtime, dt);
                 lt.translation.y = ground + runtime.vertical_offset;
 
                 const float landing_ground = ctx.crates.landing_ground_at(
                     lt.translation.x, current_world_y, lt.translation.y);
                 if (landing_ground > ground) {
-                    land_on_ground(runtime, landing_ground);
+                    JumpPhysicsModel::land_on_ground(runtime, landing_ground);
                     lt.translation.y = landing_ground;
                 }
             }
         } else {
             pause_follower_if_needed(paths, inst.follower);
-            begin_jump_if_requested(
+            (void)JumpPhysicsModel::apply_air_bounce_if_requested(
+                runtime, ctx.input, 0.0f, out);
+            JumpPhysicsModel::begin_jump_if_requested(
                 runtime, ctx.input, 0.0f, 0.0f,
                 direction, 0.0f, std::max(0.0f, lt.translation.y), out);
-            integrate_vertical(runtime, dt);
+            JumpPhysicsModel::integrate_vertical(runtime, dt);
             lt.translation.y = std::max(0.0f, lt.translation.y) + runtime.vertical_offset;
         }
 
-        scene.set_local_transform(inst.entity_root, lt);
-        update_follow_camera(runtime, ctx.camera, lt.translation);
-        fill_common_telemetry(runtime, out, old_pos, lt.translation, dt);
+        ControlledActorAccess::commit_transform(runtime, ctx, actor);
+        TelemetryReporter::fill_common(runtime, out, old_pos, lt.translation, dt);
         out.blocked = out.blocked || ctx.crates.blocked();
         out.moving = out.actual_horizontal_speed > 0.01f && !out.blocked;
         return out;
@@ -574,23 +809,24 @@ public:
     }
 
     void on_enter(Runtime& runtime, EngineServices& services, AnimatorHandle animator) override {
-        set_root_motion_active(runtime, services, animator, false);
+        RootMotionCoordinator::set_active(runtime, services, animator, false);
     }
 
     void on_exit(Runtime& runtime, EngineServices& services, AnimatorHandle animator) override {
-        set_root_motion_active(runtime, services, animator, false);
+        RootMotionCoordinator::set_active(runtime, services, animator, false);
     }
 
     [[nodiscard]] HeroLocomotionTelemetry update(Runtime& runtime,
                                                  const UpdateContext& ctx) override {
         HeroLocomotionTelemetry out;
-        if (runtime.controlled_entity_idx < 0) { return out; }
 
         auto& paths = ctx.services.paths();
-        auto& scene = ctx.services.scene();
-        auto& anim = ctx.services.animators();
-        auto& inst = ctx.manifest.entities[static_cast<std::size_t>(runtime.controlled_entity_idx)];
-        if (!scene.entity_valid(inst.entity_root)) { return out; }
+        ControlledActorFrame actor = ControlledActorAccess::load(runtime, ctx);
+        if (!actor.valid()) { return out; }
+        auto& inst = *actor.inst;
+        LocalTransform& lt = actor.transform;
+        const Vec3 old_pos = actor.old_position;
+        const bool has_follower = actor.has_follower;
 
         const float dt = static_cast<float>(ctx.fixed.delta_seconds);
         const int direction = input_direction(ctx.input);
@@ -599,43 +835,9 @@ public:
             ? direction
             : (runtime.last_move_direction != 0 ? runtime.last_move_direction : 1);
 
-        LocalTransform lt = scene.local_transform(inst.entity_root);
-        const Vec3 old_pos = lt.translation;
-        const bool has_follower = paths.follower_valid(inst.follower)
-            && paths.path_valid(inst.follower_path);
-        const bool animator_valid = anim.animator_valid(ctx.animator);
-        RootMotionResult rm{};
+        RootMotionCoordinator::RootJumpRequest root_jump;
         float current_world_y = lt.translation.y;
-        bool visual_root_jump_active = false;
         bool landed_after_root_jump = false;
-
-        auto prepare_root_jump = [&](bool jump_started) {
-            if (jump_started || (runtime.jump_active && !runtime.root_motion_active)) {
-                set_root_motion_active(runtime, ctx.services, ctx.animator, true);
-            }
-            visual_root_jump_active = runtime.root_motion_active
-                && (runtime.jump_active || jump_started);
-            if (visual_root_jump_active && animator_valid) {
-                rm = anim.root_motion(ctx.animator);
-                out.root_motion_requested = rm.has_request;
-            }
-        };
-
-        auto acknowledge_root_jump = [&]() {
-            if (!visual_root_jump_active || !rm.has_request || !animator_valid) { return; }
-
-            RootMotionAck ack;
-            ack.animator = ctx.animator;
-            ack.tick_sequence = rm.tick_sequence;
-            // The actor/collision body owns world movement. Acknowledge the
-            // part of the authored root delta that the body actually accepted
-            // so accepted displacement cannot linger as a visual-only offset
-            // and then snap away at the end of the clip.
-            ack.achieved_translation = root_translation_accepted_by_actor(
-                inst, ctx.services, lt, lt.translation - old_pos, rm.desired_translation);
-            ack.achieved_rotation = Quat::identity();
-            anim.acknowledge_root_motion(ack);
-        };
 
         if (has_follower) {
             pause_follower_if_needed(paths, inst.follower);
@@ -644,12 +846,15 @@ public:
                 paths.sample_by_distance(inst.follower_path, current_distance);
             const float current_ground = std::max(current_sample.position.y, 0.0f);
             const bool was_jump_active = runtime.jump_active;
-            const bool jump_started = begin_jump_if_requested(
+            (void)JumpPhysicsModel::apply_air_bounce_if_requested(
+                runtime, ctx.input, current_distance, out);
+            const bool jump_started = JumpPhysicsModel::begin_jump_if_requested(
                 runtime, ctx.input, current_distance,
-                jump_gameplay_speed(inst.follower_speed, direction),
-                intended_direction, root_jump_takeoff_delay(direction), current_ground, out);
-            prepare_root_jump(jump_started);
-            integrate_vertical(runtime, dt);
+                LocomotionTuning::jump_gameplay_speed(inst.follower_speed, direction),
+                intended_direction, LocomotionTuning::root_jump_takeoff_delay(direction),
+                current_ground, out);
+            root_jump = RootMotionCoordinator::prepare_jump(runtime, ctx, jump_started, out);
+            JumpPhysicsModel::integrate_vertical(runtime, dt);
 
             float next_distance = current_distance;
             if (runtime.jump_active && runtime.jump_path_speed > 0.0f) {
@@ -673,10 +878,14 @@ public:
                 ctx.crates.ground_probes_at(lt.translation.x, intended_direction, current_world_y);
             const float current_ground = current_probes.support_ground;
             const bool was_jump_active = runtime.jump_active;
-            const bool jump_started = begin_jump_if_requested(
-                runtime, ctx.input, 0.0f, jump_gameplay_speed(k_move_speed, direction),
-                intended_direction, root_jump_takeoff_delay(direction), current_ground, out);
-            prepare_root_jump(jump_started);
+            (void)JumpPhysicsModel::apply_air_bounce_if_requested(
+                runtime, ctx.input, 0.0f, out);
+            const bool jump_started = JumpPhysicsModel::begin_jump_if_requested(
+                runtime, ctx.input, 0.0f,
+                LocomotionTuning::jump_gameplay_speed(LocomotionTuning::move_speed, direction),
+                intended_direction, LocomotionTuning::root_jump_takeoff_delay(direction),
+                current_ground, out);
+            root_jump = RootMotionCoordinator::prepare_jump(runtime, ctx, jump_started, out);
 
             const int gameplay_direction =
                 runtime.jump_active && runtime.jump_path_speed > 0.0f
@@ -685,7 +894,7 @@ public:
             const float gameplay_speed =
                 runtime.jump_active && runtime.jump_path_speed > 0.0f
                     ? runtime.jump_path_speed
-                    : k_move_speed;
+                    : LocomotionTuning::move_speed;
 
             if (gameplay_direction != 0) {
                 const float signed_step =
@@ -713,26 +922,28 @@ public:
                 ? runtime.jump_ground_base
                 : next_support_ground;
             if (!runtime.jump_active && !runtime.drop_active && runtime.grounded
-                    && current_ground > next_leading_ground + k_ledge_drop_min_height) {
-                (void)begin_drop_from_ledge(runtime, current_world_y, next_leading_ground, out);
+                    && current_ground
+                        > next_leading_ground + LocomotionTuning::ledge_drop_min_height) {
+                (void)JumpPhysicsModel::begin_drop_from_ledge(
+                    runtime, current_world_y, next_leading_ground, out);
             }
 
             if (runtime.drop_active) {
-                const DropMotionStep drop =
-                    apply_drop_motion(runtime, ctx, inst, lt, dt);
+                const RootMotionCoordinator::DropMotionStep drop =
+                    RootMotionCoordinator::apply_drop_motion(runtime, ctx, inst, lt, dt);
                 out.root_motion_requested =
                     out.root_motion_requested || drop.root_motion_requested;
             } else {
                 const float ground = runtime.jump_active
                     ? runtime.jump_ground_base
                     : next_ground;
-                integrate_vertical(runtime, dt);
+                JumpPhysicsModel::integrate_vertical(runtime, dt);
                 lt.translation.y = ground + runtime.vertical_offset;
 
                 const float landing_ground = ctx.crates.landing_ground_at(
                     lt.translation.x, current_world_y, lt.translation.y);
                 if (landing_ground > ground) {
-                    land_on_ground(runtime, landing_ground);
+                    JumpPhysicsModel::land_on_ground(runtime, landing_ground);
                     lt.translation.y = landing_ground;
                 }
             }
@@ -741,30 +952,31 @@ public:
         } else {
             pause_follower_if_needed(paths, inst.follower);
             const bool was_jump_active = runtime.jump_active;
-            const bool jump_started = begin_jump_if_requested(
+            (void)JumpPhysicsModel::apply_air_bounce_if_requested(
+                runtime, ctx.input, 0.0f, out);
+            const bool jump_started = JumpPhysicsModel::begin_jump_if_requested(
                 runtime, ctx.input, 0.0f, 0.0f,
-                intended_direction, root_jump_takeoff_delay(direction),
+                intended_direction, LocomotionTuning::root_jump_takeoff_delay(direction),
                 std::max(0.0f, lt.translation.y), out);
-            prepare_root_jump(jump_started);
-            integrate_vertical(runtime, dt);
+            root_jump = RootMotionCoordinator::prepare_jump(runtime, ctx, jump_started, out);
+            JumpPhysicsModel::integrate_vertical(runtime, dt);
             lt.translation.y = std::max(0.0f, lt.translation.y) + runtime.vertical_offset;
 
             landed_after_root_jump = was_jump_active && !runtime.jump_active && runtime.grounded;
         }
 
-        scene.set_local_transform(inst.entity_root, lt);
-        update_follow_camera(runtime, ctx.camera, lt.translation);
-        acknowledge_root_jump();
+        ControlledActorAccess::commit_transform(runtime, ctx, actor);
+        RootMotionCoordinator::acknowledge_jump(runtime, ctx, inst, lt, old_pos, root_jump);
         if (landed_after_root_jump) {
-            set_root_motion_active(runtime, ctx.services, ctx.animator, false);
+            RootMotionCoordinator::set_active(runtime, ctx.services, ctx.animator, false);
         }
-        fill_common_telemetry(runtime, out, old_pos, lt.translation, dt);
-        if (visual_root_jump_active) {
-            out.root_motion_requested = out.root_motion_requested && visual_root_jump_active;
+        TelemetryReporter::fill_common(runtime, out, old_pos, lt.translation, dt);
+        if (root_jump.visual_active) {
+            out.root_motion_requested = out.root_motion_requested && root_jump.visual_active;
         }
         out.blocked = out.blocked || ctx.crates.blocked();
         out.moving = out.actual_horizontal_speed > 0.01f && !out.blocked;
-        if (visual_root_jump_active || out.jump_started) {
+        if (root_jump.visual_active || out.jump_started) {
             out.animation_speed_scale = 1.0f;
         }
         return out;
@@ -790,7 +1002,9 @@ void HeroLocomotionController::reset(CrateObstacleSystem& crates) noexcept {
     runtime_.vertical_velocity = 0.0f;
     runtime_.grounded = true;
     runtime_.jump_active = false;
+    runtime_.air_bounce_used = false;
     runtime_.jump_elapsed = 0.0f;
+    runtime_.jump_flight_duration = LocomotionTuning::jump_flight_time();
     runtime_.jump_takeoff_delay_remaining = 0.0f;
     runtime_.jump_ground_base = 0.0f;
     runtime_.jump_path_start_distance = 0.0f;
@@ -827,7 +1041,7 @@ void HeroLocomotionController::set_mode(HeroLocomotionSyncMode mode,
 void HeroLocomotionController::set_drop_profile(float seconds, float authored_height) noexcept {
     runtime_.drop_base_duration = clamp(seconds, 0.2f, 3.0f);
     runtime_.drop_duration = runtime_.drop_base_duration;
-    runtime_.drop_authored_height = authored_height > k_min_authored_drop_height
+    runtime_.drop_authored_height = authored_height > LocomotionTuning::min_authored_drop_height
         ? authored_height
         : runtime_.drop_authored_height;
 }

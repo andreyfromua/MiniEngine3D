@@ -11,9 +11,15 @@ using namespace mgl3d;
 
 class CrateObstacleSystem {
 public:
+    enum class SurfaceKind {
+        Concrete,
+        Wood,
+    };
+
     struct Crate {
         Mat4  transform{Mat4::identity()};
         Aabb  world_bounds{};
+        SurfaceKind surface{SurfaceKind::Concrete};
         int   type_label{1};
         float center_x{0.0f};
         float half_x{0.0f};
@@ -75,23 +81,33 @@ public:
     [[nodiscard]] const std::vector<Crate>& crates() const noexcept { return crates_; }
 
 private:
-    void ensure_grey_material(EngineServices& services);
+    void ensure_crate_materials(EngineServices& services);
     void ensure_marker_resources(EngineServices& services);
     void generate_tile(int tile_index, float offset);
-    void add_crate(float cx, float wx, float h, float wz, float theta, int type_label);
+    void add_crate(float cx,
+                   float wx,
+                   float h,
+                   float wz,
+                   float theta,
+                   int type_label,
+                   SurfaceKind surface);
     [[nodiscard]] float point_ground_at(float x, float feet_y) const;
     [[nodiscard]] float point_landing_ground_at(float x,
                                                 float previous_feet_y,
                                                 float next_feet_y) const;
     MeshDesc make_unit_cube() const;
-    MeshDesc make_digit_marker_mesh(int digit) const;
+    MeshDesc make_marker_quad_mesh() const;
+    TextureDesc make_digit_marker_texture(int digit) const;
 
     MeshHandle             mesh_{};
-    MaterialHandle         material_base_{};
-    MaterialInstanceHandle material_{};
-    std::array<MeshHandle, 4> marker_meshes_{};
+    MaterialHandle         concrete_material_base_{};
+    MaterialInstanceHandle concrete_material_{};
+    MaterialHandle         wood_material_base_{};
+    MaterialInstanceHandle wood_material_{};
+    MeshHandle             marker_mesh_{};
+    std::array<TextureHandle, 4> digit_textures_{};
     MaterialHandle         marker_material_base_{};
-    MaterialInstanceHandle marker_material_{};
+    std::array<MaterialInstanceHandle, 4> marker_materials_{};
     std::vector<Crate>     crates_;
     bool  enabled_{false};
     bool  blocked_{false};

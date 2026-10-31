@@ -203,6 +203,8 @@ struct AnimatorData {
     // Cross-fade ("from" clip fades out)
     AnimClipHandle fade_clip;
     float          fade_time{0.0f};
+    float          fade_speed{1.0f};
+    LoopMode       fade_loop_mode{LoopMode::Loop};
     float          fade_alpha{1.0f};   // 1 = fully current_clip
     float          fade_duration{0.0f};
 
@@ -489,7 +491,11 @@ struct AnimatorSystem::Impl {
             const AnimClipData* from = clip_data(ad.fade_clip);
             if (from) {
                 const float fd = from->duration > 0.0f ? from->duration : 1.0f;
-                ad.fade_time = std::fmod(ad.fade_time + fixed_dt * ad.speed, fd);
+                std::uint32_t fade_loop_count = 0;
+                float fade_event_cursor = 0.0f;
+                ad.fade_time = advance_time(
+                    ad.fade_time, fixed_dt, ad.fade_speed, fd,
+                    ad.fade_loop_mode, fade_loop_count, fade_event_cursor);
             }
             ad.fade_alpha = std::min(1.0f, ad.fade_alpha + fixed_dt / ad.fade_duration);
             if (ad.fade_alpha >= 1.0f) {
@@ -564,10 +570,14 @@ struct AnimatorSystem::Impl {
                 const Vec3 desired_t = cur_t - ad.prev_root_t;
                 const Quat desired_r = cur_r * inverse(ad.prev_root_r);
                 ad.tick_seq++;
+                ad.rm_result = {};
                 ad.rm_result.desired_translation = desired_t;
                 ad.rm_result.desired_rotation    = desired_r;
                 ad.rm_result.has_request         = true;
                 ad.rm_result.tick_sequence       = ad.tick_seq;
+                ad.rm_acked                      = false;
+                ad.rm_achieved_t                 = {};
+                ad.rm_achieved_r                 = Quat::identity();
 
                 // Keep unaccepted root motion in the pose. The gameplay
                 // controller acknowledges only what it applied to the actor
@@ -737,6 +747,9 @@ void AnimatorSystem::play(AnimatorHandle handle, const PlaybackRequest& req) {
     ad->event_cursor   = req.start_time;
     ad->state          = AnimatorState::Playing;
     ad->fade_clip      = {};
+    ad->fade_time      = 0.0f;
+    ad->fade_speed     = req.speed;
+    ad->fade_loop_mode = req.loop_mode;
     ad->fade_alpha     = 1.0f;
 }
 
@@ -791,6 +804,8 @@ void AnimatorSystem::cross_fade(AnimatorHandle handle, const CrossFadeRequest& r
     if (!ad || !req.target_clip.is_valid()) { return; }
     ad->fade_clip      = ad->current_clip;
     ad->fade_time      = ad->time;
+    ad->fade_speed     = ad->speed;
+    ad->fade_loop_mode = ad->loop_mode;
     ad->current_clip   = req.target_clip;
     ad->time           = 0.0f;
     ad->loop_mode      = req.loop_mode;
@@ -858,6 +873,9 @@ void AnimatorSystem::set_root_motion_policy(AnimatorHandle handle,
     ad->tick_seq = 0;
     ad->root_consumed_t = {};
     ad->root_consumed_r = Quat::identity();
+    ad->rm_acked = false;
+    ad->rm_achieved_t = {};
+    ad->rm_achieved_r = Quat::identity();
     if (root_joint_index < ad->local_pose.size()) {
         ad->prev_root_t = ad->local_pose[root_joint_index].translation;
         ad->prev_root_r = ad->local_pose[root_joint_index].rotation;
@@ -870,7 +888,14 @@ void AnimatorSystem::set_root_motion_policy(AnimatorHandle handle,
 void AnimatorSystem::acknowledge_root_motion(const RootMotionAck& ack) noexcept {
     AnimatorData* ad = impl_->animators.get(ack.animator);
     if (!ad) { return; }
-    if (ad->rm_result.tick_sequence != ack.tick_sequence) { return; }
+    if (!ad->rm_result.has_request
+            || ad->rm_acked
+            || ad->rm_result.tick_sequence != ack.tick_sequence) {
+        return;
+    }
+    ad->rm_acked = true;
+    ad->rm_achieved_t = ack.achieved_translation;
+    ad->rm_achieved_r = ack.achieved_rotation;
     ad->rm_result.achieved_translation = ack.achieved_translation;
     ad->rm_result.achieved_rotation    = ack.achieved_rotation;
     const Vec3 da = ack.achieved_translation;
@@ -881,6 +906,7 @@ void AnimatorSystem::acknowledge_root_motion(const RootMotionAck& ack) noexcept 
     // Rejected rotation = desired * inverse(achieved)
     ad->rm_result.rejected_rotation =
         normalize(ad->rm_result.desired_rotation * inverse(ack.achieved_rotation));
+    ad->rm_result.has_request = false;
 
     if (ad->root_policy == RootMotionPolicy::RequestClamped
             && ad->root_joint_index < ad->local_pose.size()) {

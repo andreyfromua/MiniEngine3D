@@ -2,7 +2,7 @@ import bpy
 import json
 import os
 
-EXPORT_DIR = "/Users/YOUR_NAME/Desktop/blender_export"
+EXPORT_DIR = bpy.path.abspath("//blender_export")
 
 GLB_FILE = os.path.join(EXPORT_DIR, "scene.glb")
 PATHS_FILE = os.path.join(EXPORT_DIR, "scene_paths.json")

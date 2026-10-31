@@ -10,6 +10,19 @@ E0 provides:
 - A portable GLSL 330/GLSL ES 300 smoke shader and standalone triangle application.
 - CMake install/export packaging and public-boundary checks.
 
+## Cleaning generated files
+
+Run `make clean-preview` to list generated outputs, or `make clean` to remove
+configured `build/` and `build-*/` trees, object files, Python bytecode, CTest
+logs, `.DS_Store` files, and generated `imgui.ini` settings. Stop running apps
+and development servers first. Cleanup preserves source files and runtime GLB
+models; rebuilding afterward requires configuring CMake again and restoring
+its fetched dependencies. Python 3 is required for the cleanup script.
+
+The three GLB files under `apps/*/assets/` are runtime inputs, not compiled
+artifacts. Include the two optimized platformer models when committing the
+demo; the showcase also references them using repository-relative paths.
+
 ## Native build
 
 Prerequisites are CMake 3.25+, a C++20 compiler, GLFW 3.4 or dependency-fetch access, Python, and Git. GLAD 2.0.8 is generated from its pinned source revision during configuration.

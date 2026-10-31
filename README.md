@@ -1,6 +1,6 @@
 # MGL3D
 
-MGL3D is the working implementation of the minimal, portable, reusable OpenGL 3D engine specified in [minimal-opengl-3d-engine-specification.md](minimal-opengl-3d-engine-specification.md).
+MGL3D is the working implementation of the minimal, portable, reusable OpenGL 3D engine specified in [minimal-opengl-3d-engine-specification.md](docs/minimal-opengl-3d-engine-specification.md).
 
 E0 provides:
 
@@ -122,3 +122,13 @@ ctest --preset native-debug -L e6
 ## Installed-package consumer
 
 Install MGL3D to a staging prefix, then configure `tests/e0/consumer` with `CMAKE_PREFIX_PATH` pointing at that prefix. The consumer uses only `find_package(MGL3D)` and `MGL3D::mgl3d`.
+
+## License
+
+The project's original engine and application code and accompanying documentation
+are licensed under the [MIT License](LICENSE), copyright (c) 2026 Andrii Zaikin.
+
+Third-party components retain their own terms; see [Third-Party Notices](THIRD_PARTY_NOTICES.md).
+This code license does not grant rights to models, textures, or third-party
+font-derived graphics. The modified Mixamo Ninja is excluded from the repository;
+see [character asset setup and distribution notes](apps/platformer_playable_demo/assets/README.md).

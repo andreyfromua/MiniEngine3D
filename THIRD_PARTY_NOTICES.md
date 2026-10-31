@@ -8,7 +8,11 @@ E0 uses the following pinned runtime/build dependencies. Their types do not appe
 | GLAD | 2.0.8 | MIT; generated Khronos material carries its applicable notices | https://github.com/Dav1dde/glad |
 | Emscripten SDK | 5.0.3 | MIT and bundled component licenses | https://github.com/emscripten-core/emsdk |
 
-Release packaging must include the exact license texts from the resolved dependency revisions. The engine project's own distribution license remains a project-owner decision and is not implied by these notices.
+Release packaging must include the exact license texts from the resolved dependency revisions.
+The project's original code and accompanying documentation are licensed under the
+[MIT License](LICENSE), copyright (c) 2026 Andrii Zaikin. That license does not
+replace third-party terms or grant rights to models, textures, or third-party
+font-derived graphics.
 
 ## Demo character assets
 

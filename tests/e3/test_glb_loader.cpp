@@ -92,6 +92,62 @@ std::vector<std::byte> make_minimal_glb() {
     return glb;
 }
 
+// GLB whose only texture is a WebP image referenced via EXT_texture_webp (no
+// PNG/JPEG fallback), to exercise the libwebp decode path + extension routing.
+std::vector<std::byte> make_webp_glb() {
+    // 8x8 lossless WebP (RIFF/WEBP), generated offline with Pillow.
+    static const unsigned char webp[] = {
+        82,73,70,70,30,0,0,0,87,69,66,80,86,80,56,76,17,0,0,0,47,7,192,1,
+        0,7,80,148,34,23,165,255,129,136,232,127,0,0
+    };
+    const float positions[] = {0,0,0, 1,0,0, 0,1,0};
+
+    std::vector<std::byte> bin_body;
+    for (float f : positions) {
+        std::byte b[sizeof(float)];
+        std::memcpy(b, &f, sizeof(float));
+        for (auto byte : b) { bin_body.push_back(byte); }
+    }
+    const std::size_t webp_offset = bin_body.size();  // 36 (4-aligned)
+    for (unsigned char c : webp) { bin_body.push_back(static_cast<std::byte>(c)); }
+
+    const std::string json =
+        R"({"asset":{"version":"2.0"},"extensionsUsed":["EXT_texture_webp"],)"
+        R"("scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],)"
+        R"("meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],)"
+        R"("materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],)"
+        R"("textures":[{"sampler":0,"extensions":{"EXT_texture_webp":{"source":0}}}],)"
+        R"("samplers":[{}],"images":[{"bufferView":1,"mimeType":"image/webp"}],)"
+        R"("accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[-1,-1,-1],"max":[1,1,1]}],)"
+        R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},)"
+        R"({"buffer":0,"byteOffset":36,"byteLength":38}],)"
+        R"("buffers":[{"byteLength":74}]})";
+    (void)webp_offset;
+
+    std::vector<std::byte> json_body;
+    for (char c : json) { json_body.push_back(static_cast<std::byte>(c)); }
+    pad4(json_body, static_cast<std::byte>(' '));
+    std::vector<std::byte> bin_padded = bin_body;
+    pad4(bin_padded, static_cast<std::byte>(0));
+
+    const auto json_chunk_len = static_cast<std::uint32_t>(json_body.size());
+    const auto bin_chunk_len  = static_cast<std::uint32_t>(bin_padded.size());
+    const auto total = 12u + 8u + json_chunk_len + 8u + bin_chunk_len;
+
+    std::vector<std::byte> glb;
+    glb.reserve(total);
+    write_u32(glb, 0x46546C67u);
+    write_u32(glb, 2u);
+    write_u32(glb, total);
+    write_u32(glb, json_chunk_len);
+    write_u32(glb, 0x4E4F534Au);
+    glb.insert(glb.end(), json_body.begin(), json_body.end());
+    write_u32(glb, bin_chunk_len);
+    write_u32(glb, 0x004E4942u);
+    glb.insert(glb.end(), bin_padded.begin(), bin_padded.end());
+    return glb;
+}
+
 // Corrupt GLB: correct magic, garbage after
 std::vector<std::byte> make_corrupt_glb() {
     std::vector<std::byte> buf;
@@ -287,4 +343,22 @@ TEST_CASE("AssetSystem: KTX2 image in GLB produces Failed with correct error") {
     const std::string err = sys.model_error(h);
     // Must contain the spec-mandated error string
     CHECK(err.find("Missing compressed-texture module") != std::string::npos);
+}
+
+TEST_CASE("load_model_from_bytes: WebP texture (EXT_texture_webp) decodes via libwebp") {
+    AssetSystem sys;
+    RenderSystem render;
+    REQUIRE(sys.initialize(render));
+
+    const auto glb = make_webp_glb();
+    ModelHandle h = sys.load_model_from_bytes(glb, render);
+    REQUIRE(h.is_valid());
+    CHECK(sys.model_state(h) == AssetState::Ready);
+
+    const ModelResource* res = sys.model(h);
+    REQUIRE(res != nullptr);
+    // The WebP image decoded and registered as a texture. This GLB has no
+    // PNG/JPEG fallback, so a decode failure would leave no texture at all.
+    REQUIRE(!res->textures.empty());
+    CHECK(res->textures[0].is_valid());
 }

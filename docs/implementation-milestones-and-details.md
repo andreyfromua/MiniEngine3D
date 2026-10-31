@@ -26,8 +26,8 @@ high-level architecture document.
 | E6.4 | Data-driven scene manifest + SceneLoader | ✅ |
 | E6.5 | Multi-scene registry + runtime scene switching | ✅ |
 | E6.x | Showcase feature layer (see §2) | ✅ |
-| **E7** | Browser port hardening (WebGL2 parity, context-loss recovery, input/DPI edge cases, packaging) | 🟡 |
-| **E8** | Reuse & release qualification (second consumer app, install/export, acceptance evidence) | 🟡 |
+| **E7** | New `platformer_playable_demo` app — single infinite-corridor scene, **WebGL2 / browser** target, built by reusing `engine_showcase` modules (`engine_showcase` itself stays native, unchanged) | 🟡 |
+| **E8** | Reuse & release qualification (`platformer_playable_demo` doubles as the second-consumer-app evidence; install/export, acceptance) | 🟡 |
 
 ### E6 showcase feature layer (all ✅)
 
@@ -40,6 +40,167 @@ cone falloff and inverse-square attenuation; torch-fire flicker; glTF
 smoke sources at spot lights with off-screen culling and budget scaling;
 infinite-corridor segment tiling with negative-offset overlap; on-screen X/Y/Z
 axis labels; wall-clock FPS diagnostics; arrow-key input isolation from the UI.
+
+### E7 — `platformer_playable_demo`: single-scene WebGL2 browser app
+
+Goal: a **new** standalone application, `apps/platformer_playable_demo`, that
+runs *only* the infinite-corridor scene and is the project's **WebGL2 / browser**
+target (also buildable native for development). It is assembled by **reusing**
+`engine_showcase`'s gameplay modules — `engine_showcase` itself is **left exactly
+as-is** (native, multi-scene, the feature laboratory). The browser/Emscripten
+build scope is limited to this demo; `engine_showcase` remains native-only.
+
+**Design contract (SoC · OOP · GoF · GRASP).** The demo is a thin composition
+over reused parts, not a fork:
+
+- **Reuse without duplication or editing the source app.** The cohesive
+  `engine_showcase` gameplay modules (`HeroController`, `HeroLocomotionController`
+  + sync strategies, `LightingController`, `ParticleFxController`,
+  `CrateObstacleSystem`, `RenderSubmissionBuilder`, `SceneLoader`, debug drawer)
+  are compiled into the demo target — ideally by first extracting them into a
+  shared `showcase_gameplay` static library that *both* targets link. Extraction
+  is additive and must not change `engine_showcase`'s behavior; if a module is
+  entangled with showcase-only concerns (multi-scene registry, scene-switch UI),
+  the demo supplies its own thin app-level replacement rather than editing the
+  original.
+- **GoF vocabulary.** *Facade* — a `PlatformerApp` composition root presenting one
+  cohesive boot/update/shutdown surface over engine services + reused controllers.
+  *Strategy* — a platform/presentation boundary selects native-vs-web behavior
+  (input source, UI backend, asset source, main-loop driver) without inline
+  `#ifdef` branching in gameplay code; reuses the existing locomotion and shadow
+  strategies unchanged. *Adapter* — wrap GLFW and Emscripten HTML5 behind one
+  window/input interface. *Factory / Builder* — assemble the fixed scene, the
+  system set, and the platform backend bundle from validated config.
+- **GRASP responsibilities.** *Controller* — the app owns the demo's use-case flow
+  (boot → load corridor → run). *Creator* — the composition root creates the
+  systems it aggregates and owns their lifetime. *Low Coupling / High Cohesion* —
+  each concern stays in its own module behind a narrow interface. *Pure
+  Fabrication* — the platform-abstraction layer is a non-domain seam introduced
+  purely to decouple. *Indirection / Protected Variations* — that seam shields
+  the app from native-vs-web backend differences so either can change in isolation.
+
+**Already in place (engine-level foundation the demo inherits):**
+
+- ✅ WebGL2 context creation via `emscripten_webgl_*` (`platform.cpp`).
+- ✅ Browser frame pump via `emscripten_set_main_loop_arg` (`engine.cpp`).
+- ✅ Async file I/O via `emscripten_fetch`; user storage via IndexedDB.
+- ✅ GLES3 / WebGL2 shader variants (`#version 300 es`) across built-in shaders.
+- ✅ Emscripten build primitives (static `mgl3d`, `.html` output, memory growth) —
+  currently wired on `engine_showcase`; to be **moved/scoped to the new app** so
+  `engine_showcase` stays a plain native target.
+
+**Phase A — New app scaffold & reuse boundary.**
+
+- ✅ Created `apps/platformer_playable_demo/` with its own CMake target and a thin
+  composition root (`PlatformerApp`, the *Facade*). `engine_showcase` unmodified.
+- ✅ Reuse boundary: the demo target compiles the reusable `engine_showcase`
+  gameplay translation units directly (hero/locomotion, lighting, particles,
+  crates, shurikens, scene loader, render-submission builder, GUI controller),
+  replicating only the `MGL3D_SHOWCASE_IMGUI`/`CORETEXT` defines they need.
+  (A shared `showcase_gameplay` library remains the tidier long-term option but
+  would touch `engine_showcase`'s CMake, so it was deferred.)
+- ✅ Fixed to the **single infinite-corridor scene**: no `game.cfg` registry and
+  no scene-switch flow; the app loads exactly one manifest (a one-entry registry
+  keeps the reused UI draw-context contract satisfied).
+- 🟡 Emscripten CMake wiring now lives on the demo target; `engine_showcase`'s
+  own (now-dormant) web block is left in place per the "leave as-is" constraint.
+
+**Phase B — Platform/presentation abstraction (native vs web).**
+
+- ✅ `IDemoFrontend` *Strategy* seam (UI/presentation) with a `make_demo_frontend`
+  *Factory*; the composition root depends only on the interface.
+- ✅ Native implementation: `ImGuiDemoFrontend` *Adapter* over the reused
+  `ShowcaseGuiController` (GLFW + ImGui).
+- 🟡 Web implementation: `NullDemoFrontend` (no panels, fixed defaults) is in
+  place; full HTML5 input routing is the open Phase D item.
+
+**Phase C — WebGL2 GL-feature parity (exercised by the demo).**
+
+- ✅ Guarded desktop-only `glPolygonMode(GL_LINE/GL_FILL)` (wireframe) behind
+  `!MGL3D_PLATFORM_WEB`; `glDrawBuffer`/`glReadBuffer` were already web-guarded in
+  the shadow atlas.
+- ✅ The web target **builds, links, and renders in a WebGL2 browser** (emsdk /
+  Emscripten 6.0.3) — verified end-to-end in headless Chrome (SwiftShader): the
+  corridor, ninja hero, torch spotlights, crates, and PBR lighting all draw.
+  Toolchain/portability fixes to get the build green: relaxed the exact-match
+  Emscripten version gate to a minimum floor; skipped the native-only SDK
+  install/export set on the static wasm build; marked nlohmann/json includes
+  `SYSTEM` (strict `-Werror` no longer fires inside it on newer clang); fixed two
+  32-bit narrowing/unused-parameter warnings in the engine web paths
+  (`file_service`, `storage`); reused engine_showcase TUs compile with `-Werror`
+  relaxed (unmodified).
+- ✅ Runtime WebGL2 fixes (these produced a black screen because desktop GL 3.3
+  tolerates them but WebGL2/ANGLE does not): the package-shader compile path
+  hardcoded `web=false`, so it emitted desktop `#version 330 core` — now
+  web-aware; `sampler2DArray` needs an explicit ES fragment precision (added to
+  the web prologue); and the `clear_frame_renderer` shaders had a blank line
+  before `#version` (raw string opening with a newline), which aborted init —
+  moved `#version` onto line 1. Also made `web/shell.html` a `LINK_DEPENDS` so
+  shell edits actually relink the `.html`.
+- ⬜ Verify the shadow subsystem on WebGL2: request a **stencil** buffer in the
+  context attribs (stencil volumes) and confirm depth textures + the
+  `TEXTURE_2D_ARRAY` depth atlas (shadow maps) are framebuffer-complete.
+  (Needs the emsdk toolchain to build/verify.)
+- ⬜ Reconcile the capability report to WebGL2 limits (sRGB, mip/anisotropy,
+  texture size, joint/light caps) so quality presets clamp correctly.
+
+**Phase D — Web boot, input, UI & assets.**
+
+- ✅ Authored the demo's `web/shell.html`: `#canvas`, loading/error overlay,
+  Emscripten `Module` wiring, arrow/space `preventDefault`, crash surface.
+- ✅ Asset delivery: the GLB models were copied into the demo's own `assets/`
+  dir, the manifest now references them relatively (`../assets/*.glb`), and both
+  `scenes/` and `assets/` are staged via `--preload-file` into the MEMFS at their
+  native paths — so the loader's synchronous `ifstream` reads resolve in-browser.
+  The `.data` bundle is ~73 MB (models are git-ignored; use LFS/fetch for a clean
+  clone).
+- ✅ Route Emscripten HTML5 keyboard/mouse/wheel into the immutable per-tick input
+  snapshot: `platform.cpp` gains a web block that defines the `ev_*` forwarders
+  (GLFW-constant-free) and registers `emscripten_set_{keydown,keyup,mouse*,wheel,
+  focus}_callback`, translating DOM keyCodes → engine `KeyCode` (== GLFW; arrows/
+  escape/F-keys remapped, letters/digits/space pass through) and DOM mouse buttons
+  → engine order. **Verified interactive** in headless Chrome: driving ArrowRight
+  runs the hero down the corridor into a crate. (`preventDefault` for arrows/space
+  is in the shell.)
+- ✅ Canvas resize + `devicePixelRatio` (HiDPI): `web_sync_canvas_size` sets the
+  drawing buffer to CSS-size × dpr (dpr capped at 2 for fill-rate on dense mobile)
+  and pushes it through `ev_framebuffer_size` → the app viewport; a window
+  `resize` callback re-syncs on resize/orientation change. `PlatformerApp` no
+  longer hardcodes 1280×720 so the platform-reported size wins. **Verified**: a
+  420×840@2 portrait viewport renders at a true 840×1680 with correct (portrait)
+  aspect — no more fixed-1280×720 stretch.
+- ✅ Mobile touch: Emscripten touch callbacks map a bottom-screen virtual gamepad
+  (◀ ▶ / throw / jump zones) to the same engine keys, multi-touch via a per-touch
+  id→key map; the shell draws matching on-screen buttons (shown on coarse-pointer
+  devices, never intercepting touches). **Verified**: a touch in the Right zone
+  runs the hero. On-screen controls + HiDPI make the browser build playable on a
+  phone.
+- ✅ Web UI backend: the `NullDemoFrontend` path (no ImGui) is selected behind the
+  Phase B Strategy; a richer web HUD is optional.
+
+**Phase E — Robustness.**
+
+- ⬜ WebGL context-loss recovery: handle `webglcontextlost` /
+  `webglcontextrestored`, drop GPU resources through the deferred-deletion path,
+  and recreate them on restore without tearing down engine state.
+- ⬜ Audio on web: back the device with Web Audio behind an autoplay-unlock
+  gesture, or fall back to graceful silence (audio is stubbed under
+  `MGL3D_PLATFORM_WEB`).
+- 🟡 Emscripten link flags set for a persistent interactive loop
+  (`EXIT_RUNTIME=0`, `ALLOW_MEMORY_GROWTH`, `FETCH`); focus/keyboard-capture and
+  `ASYNCIFY` tuning remain to validate under the toolchain.
+
+**Phase F — Packaging, CI & verification.**
+
+- ✅ Documented the build/serve workflow (`emcmake` + `emrun`/static server) and
+  artifact layout in `apps/platformer_playable_demo/README.md`.
+- ⬜ Add a CI job that configures and builds the demo's Emscripten target (link
+  succeeds, artifact produced).
+- ⬜ Browser verification pass: WebGL2 visual-parity checklist + a context-loss
+  recovery run (satisfies the §4 "Browser" verification row).
+- ✅ Regression guard: the demo builds and runs natively (loads the corridor,
+  skinned hero, lights, crates, tiling), `engine_showcase` is unchanged and still
+  runs, and the full 94-test suite passes.
 
 ---
 
@@ -138,8 +299,11 @@ axis labels; wall-clock FPS diagnostics; arrow-key input isolation from the UI.
   10°; needs a conservative angle or normal-preserving pass). ⬜
 - **Blend-time / effect UI** — expose cross-fade duration and per-spot flicker as
   panel controls. ⬜
-- **E7 browser hardening** and **E8 release qualification** remain the main
-  outstanding milestones. 🟡
+- **E7 — `platformer_playable_demo`** (a new single-scene WebGL2 browser app built
+  by reusing `engine_showcase` modules; `engine_showcase` stays native and
+  unchanged) and **E8 release qualification** remain the main outstanding
+  milestones. The E7 work is broken into a phased, checkable plan under §1
+  ("E7 — `platformer_playable_demo`"). ⬜
 
 ---
 

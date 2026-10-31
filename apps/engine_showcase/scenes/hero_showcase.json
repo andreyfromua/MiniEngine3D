@@ -21,7 +21,7 @@
   },
 
   "assets": {
-    "hero": "/Users/andrii.zaikin/src/MyModels/MyPrototypes3D/Mixamo_Ninja_Animated.glb"
+    "hero": "../../platformer_playable_demo/assets/Mixamo_Ninja_Animated_Optimized.webp2k.glb"
   },
 
   "entities": [

@@ -52,6 +52,11 @@ public:
     void ev_focus(int focused) noexcept;
     void ev_framebuffer_size(int w, int h) noexcept;
 
+#if defined(MGL3D_PLATFORM_WEB)
+    // Register Emscripten HTML5 keyboard/mouse/wheel callbacks (web has no GLFW).
+    void install_web_input() noexcept;
+#endif
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

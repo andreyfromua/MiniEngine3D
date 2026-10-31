@@ -11,6 +11,7 @@ set(MGL3D_CGLTF_VERSION "v1.14")
 set(MGL3D_STB_COMMIT "ae721c50eaf761660b4f90cc590453cdb0c2acd0")  # pinned stable
 set(MGL3D_JSON_VERSION "v3.11.3")
 set(MGL3D_IMGUI_VERSION "v1.91.8")
+set(MGL3D_LIBWEBP_VERSION "v1.4.0")
 
 function(mgl3d_fetch_asset_dependencies)
     # cgltf — single-header GLB/glTF parser; no CMakeLists.txt in v1.14
@@ -51,10 +52,53 @@ function(mgl3d_fetch_asset_dependencies)
         GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(nlohmann_json)
+    # Treat its headers as SYSTEM so the engine's strict -Werror flags do not fire
+    # inside third-party code (e.g. -Wsign-conversion on newer clang toolchains).
+    if(TARGET nlohmann_json)
+        get_target_property(_njson_inc nlohmann_json INTERFACE_INCLUDE_DIRECTORIES)
+        if(_njson_inc)
+            set_target_properties(nlohmann_json PROPERTIES
+                INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_njson_inc}")
+        endif()
+    endif()
+
+    # libwebp — WebP image decoding (decoder only). Portable C; builds native and
+    # under Emscripten. Everything but the decoder is disabled to keep it small.
+    set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_GIF2WEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_IMG2WEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_VWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_WEBPINFO OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_LIBWEBPMUX OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_WEBPMUX OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_WEBP_JS OFF CACHE BOOL "" FORCE)
+    set(WEBP_USE_THREAD OFF CACHE BOOL "" FORCE)  # avoid pthread dependency (wasm)
+    set(WEBP_LINK_STATIC ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        libwebp
+        GIT_REPOSITORY https://github.com/webmproject/libwebp.git
+        GIT_TAG        ${MGL3D_LIBWEBP_VERSION}
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(libwebp)
+    # Expose the public headers (<webp/decode.h>) as a SYSTEM include on the
+    # decoder target, so consumers resolve it and strict -Werror ignores its
+    # headers. libwebp does not reliably set this itself across toolchains.
+    if(TARGET webpdecoder)
+        # Wrap in BUILD_INTERFACE: the path lives in the build tree (FetchContent
+        # sources), which CMake rejects as a bare INTERFACE include on regenerate
+        # ("prefixed in the build directory"). We never install/export webpdecoder,
+        # so a build-only interface is correct.
+        target_include_directories(webpdecoder SYSTEM INTERFACE
+            "$<BUILD_INTERFACE:${libwebp_SOURCE_DIR}/src>")
+    endif()
 endfunction()
 
 function(mgl3d_link_asset_dependencies target)
-    target_link_libraries(${target} PRIVATE mgl3d_cgltf mgl3d_stb nlohmann_json::nlohmann_json)
+    target_link_libraries(${target} PRIVATE mgl3d_cgltf mgl3d_stb nlohmann_json::nlohmann_json webpdecoder)
 endfunction()
 
 function(mgl3d_fetch_common_dependencies)
@@ -89,10 +133,13 @@ function(mgl3d_configure_dependencies)
     mgl3d_fetch_asset_dependencies()
 
     if(EMSCRIPTEN)
-        if(NOT CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL MGL3D_EMSCRIPTEN_VERSION)
+        # CMAKE_CXX_COMPILER_VERSION here is the emsdk toolchain's underlying clang
+        # version. Treat the pinned value as a minimum floor rather than an exact
+        # match so newer emsdk releases build without churn.
+        if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS MGL3D_EMSCRIPTEN_VERSION)
             message(
                 FATAL_ERROR
-                "MGL3D browser builds require Emscripten ${MGL3D_EMSCRIPTEN_VERSION}; found ${CMAKE_CXX_COMPILER_VERSION}"
+                "MGL3D browser builds require an Emscripten/clang toolchain >= ${MGL3D_EMSCRIPTEN_VERSION}; found ${CMAKE_CXX_COMPILER_VERSION}"
             )
         endif()
         return()

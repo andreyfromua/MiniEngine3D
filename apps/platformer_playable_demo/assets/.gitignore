@@ -1,0 +1,4 @@
+# Keep only the two runtime models referenced by the scene manifests.
+*.glb
+!Castle_Corridor_Repeatable_Textured_Low-Poly_Optimized.webp2k.glb
+!Mixamo_Ninja_Animated_Optimized.webp2k.glb

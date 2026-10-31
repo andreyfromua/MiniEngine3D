@@ -15,16 +15,24 @@
 #define STBI_NO_PNM
 #include <stb_image.h>
 
+#include <webp/decode.h>  // WebP decoding (stb_image cannot read WebP)
+
 #include "glb_loader.hpp"
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <cstring>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
 #include <mgl3d/math.hpp>
 #include <mgl3d/render.hpp>
+
+#if defined(MGL3D_PLATFORM_WEB)
+#include "platform/web_env.hpp"  // web_is_mobile()
+#endif
 
 namespace mgl3d::detail {
 namespace {
@@ -82,6 +90,74 @@ struct DecodedImage {
     bool ok{false};
 };
 
+// Extract the `source` image index from an EXT_texture_webp extension's raw JSON
+// (`{"source":N}`). Returns -1 if absent. Kept minimal to avoid a JSON include.
+int webp_extension_source(const char* json) noexcept {
+    if (!json) { return -1; }
+    const std::string_view s(json);
+    std::size_t pos = s.find("\"source\"");
+    if (pos == std::string_view::npos) { return -1; }
+    pos = s.find(':', pos);
+    if (pos == std::string_view::npos) { return -1; }
+    ++pos;
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) { ++pos; }
+    int value = 0;
+    bool any = false;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        value = value * 10 + (s[pos] - '0');
+        ++pos;
+        any = true;
+    }
+    return any ? value : -1;
+}
+
+#if defined(MGL3D_PLATFORM_WEB)
+// Halve an RGBA8 image with a 2x2 box filter (one mip step).
+void box_halve_rgba(DecodedImage& im) noexcept {
+    const int nw = std::max(1, im.width / 2);
+    const int nh = std::max(1, im.height / 2);
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(nw) * static_cast<std::size_t>(nh) * 4);
+    for (int y = 0; y < nh; ++y) {
+        const int sy0 = std::min(y * 2, im.height - 1);
+        const int sy1 = std::min(sy0 + 1, im.height - 1);
+        for (int x = 0; x < nw; ++x) {
+            const int sx0 = std::min(x * 2, im.width - 1);
+            const int sx1 = std::min(sx0 + 1, im.width - 1);
+            for (int ch = 0; ch < 4; ++ch) {
+                const auto at = [&](int px, int py) -> int {
+                    const std::size_t idx =
+                        ((static_cast<std::size_t>(py) * static_cast<std::size_t>(im.width)
+                          + static_cast<std::size_t>(px)) * 4)
+                        + static_cast<std::size_t>(ch);
+                    return im.pixels[idx];
+                };
+                const std::size_t oidx =
+                    ((static_cast<std::size_t>(y) * static_cast<std::size_t>(nw)
+                      + static_cast<std::size_t>(x)) * 4)
+                    + static_cast<std::size_t>(ch);
+                out[oidx] =
+                    static_cast<std::uint8_t>((at(sx0, sy0) + at(sx1, sy0) + at(sx0, sy1) + at(sx1, sy1) + 2) / 4);
+            }
+        }
+    }
+    im.width = nw;
+    im.height = nh;
+    im.pixels = std::move(out);
+}
+
+// Cap the largest texture dimension on web. 2K textures decode to ~16 MB each of
+// RGBA (plus mips); a few of them exhaust the GPU memory of low-end mobile WebGL2
+// contexts, which then lose the context (surfacing as null shaders / a lost-context
+// event). Halving to <=1024 cuts texture memory ~4x. Native builds are untouched.
+void cap_image_dimension(DecodedImage& im, int max_dim) noexcept {
+    if (!web_is_mobile()) { return; }  // desktop browsers keep full-resolution textures
+    while (im.ok && im.width > 1 && im.height > 1
+           && (im.width > max_dim || im.height > max_dim)) {
+        box_halve_rgba(im);
+    }
+}
+#endif
+
 DecodedImage decode_image(const cgltf_image* img, const cgltf_data* /*data*/) {
     DecodedImage result;
     const cgltf_buffer_view* bv = img->buffer_view;
@@ -89,6 +165,30 @@ DecodedImage decode_image(const cgltf_image* img, const cgltf_data* /*data*/) {
 
     const auto* src = static_cast<const stbi_uc*>(bv->buffer->data) + bv->offset;
     const int len = static_cast<int>(bv->size);
+
+    // WebP (EXT_texture_webp or a raw WebP payload) — stb_image cannot decode it,
+    // so route it through libwebp. Detected by mime type or the RIFF/WEBP magic.
+    const bool is_webp =
+        (img->mime_type && std::string_view(img->mime_type) == "image/webp")
+        || (len >= 12
+            && std::memcmp(src, "RIFF", 4) == 0
+            && std::memcmp(src + 8, "WEBP", 4) == 0);
+    if (is_webp) {
+        int ww = 0, hh = 0;
+        std::uint8_t* wpix = WebPDecodeRGBA(
+            reinterpret_cast<const std::uint8_t*>(src), static_cast<std::size_t>(len), &ww, &hh);
+        if (!wpix) { return result; }
+        result.width    = ww;
+        result.height   = hh;
+        result.channels = 4;
+        result.pixels.assign(wpix, wpix + static_cast<std::size_t>(ww * hh * 4));
+        WebPFree(wpix);
+        result.ok = true;
+#if defined(MGL3D_PLATFORM_WEB)
+        cap_image_dimension(result, 1024);
+#endif
+        return result;
+    }
 
     int w = 0, h = 0, c = 0;
     stbi_uc* pix = stbi_load_from_memory(src, len, &w, &h, &c, 4);
@@ -100,6 +200,9 @@ DecodedImage decode_image(const cgltf_image* img, const cgltf_data* /*data*/) {
     result.pixels.assign(pix, pix + static_cast<std::size_t>(w * h * 4));
     stbi_image_free(pix);
     result.ok = true;
+#if defined(MGL3D_PLATFORM_WEB)
+    cap_image_dimension(result, 1024);
+#endif
     return result;
 }
 
@@ -203,10 +306,24 @@ GlbLoadResult load_glb(std::span<const std::byte> bytes, RenderSystem& render) {
         }
     }
 
-    // Helper: texture index → engine handle
+    // Helper: texture index → engine handle. Prefers the EXT_texture_webp source
+    // when present (cgltf does not parse that extension, so its raw JSON
+    // `{"source":N}` is read here), since the engine can now decode WebP. Falls
+    // back to the standard PNG/JPEG image otherwise.
     auto tex_handle = [&](const cgltf_texture* t) -> TextureHandle {
-        if (!t || !t->image) { return {}; }
-        const std::size_t idx = static_cast<std::size_t>(t->image - data->images);
+        if (!t) { return {}; }
+        const cgltf_image* image = t->image;
+        for (cgltf_size e = 0; e < t->extensions_count; ++e) {
+            const cgltf_extension& ext = t->extensions[e];
+            if (!ext.name || !ext.data
+                || std::string_view(ext.name) != "EXT_texture_webp") { continue; }
+            const int webp_src = webp_extension_source(ext.data);
+            if (webp_src >= 0 && static_cast<cgltf_size>(webp_src) < data->images_count) {
+                image = &data->images[webp_src];
+            }
+        }
+        if (!image) { return {}; }
+        const std::size_t idx = static_cast<std::size_t>(image - data->images);
         return idx < image_handles.size() ? image_handles[idx] : TextureHandle{};
     };
 

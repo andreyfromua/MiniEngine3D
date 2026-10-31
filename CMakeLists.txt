@@ -125,6 +125,7 @@ if(MGL3D_BUILD_SAMPLES)
         mgl3d_fetch_imgui_dependencies()
     endif()
     add_subdirectory(apps/engine_showcase) # E6 interactive engine showcase
+    add_subdirectory(apps/platformer_playable_demo) # E7 single-scene WebGL2 browser demo
 endif()
 
 if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
@@ -145,43 +146,49 @@ if(MGL3D_BUILD_TESTS AND BUILD_TESTING)
     add_subdirectory(tests/e6)   # Interactive engine showcase
 endif()
 
-install(
-    TARGETS mgl3d
-    EXPORT MGL3DTargets
-    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
-    INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-)
-install(
-    DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/mgl3d"
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-    FILES_MATCHING PATTERN "*.hpp"
-)
-install(
-    FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/mgl3d/version.hpp"
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/mgl3d"
-)
-install(
-    EXPORT MGL3DTargets
-    FILE MGL3DTargets.cmake
-    NAMESPACE MGL3D::
-    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/MGL3D"
-)
+# The installable SDK package (library + export set) is a native concern. On
+# Emscripten mgl3d is STATIC, so its export set would require every private
+# dependency (stb, nlohmann_json) to be exported too; the browser build only
+# needs the app executable, not an installable SDK, so skip these rules.
+if(NOT EMSCRIPTEN)
+    install(
+        TARGETS mgl3d
+        EXPORT MGL3DTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    )
+    install(
+        DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/mgl3d"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        FILES_MATCHING PATTERN "*.hpp"
+    )
+    install(
+        FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/mgl3d/version.hpp"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/mgl3d"
+    )
+    install(
+        EXPORT MGL3DTargets
+        FILE MGL3DTargets.cmake
+        NAMESPACE MGL3D::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/MGL3D"
+    )
 
-configure_package_config_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/MGL3DConfig.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/MGL3DConfig.cmake"
-    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/MGL3D"
-)
-write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/MGL3DConfigVersion.cmake"
-    VERSION "${PROJECT_VERSION}"
-    COMPATIBILITY SameMajorVersion
-)
-install(
-    FILES
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/MGL3DConfig.cmake.in"
         "${CMAKE_CURRENT_BINARY_DIR}/MGL3DConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/MGL3D"
+    )
+    write_basic_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/MGL3DConfigVersion.cmake"
-    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/MGL3D"
-)
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMajorVersion
+    )
+    install(
+        FILES
+            "${CMAKE_CURRENT_BINARY_DIR}/MGL3DConfig.cmake"
+            "${CMAKE_CURRENT_BINARY_DIR}/MGL3DConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/MGL3D"
+    )
+endif()

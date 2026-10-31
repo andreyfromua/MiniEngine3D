@@ -124,7 +124,8 @@ FileRequestHandle FileService::request(
         FileResult result;
         result.status = FileRequestStatus::Complete;
         result.bytes.resize(static_cast<std::size_t>(fetch->numBytes));
-        std::memcpy(result.bytes.data(), fetch->data, fetch->numBytes);
+        std::memcpy(result.bytes.data(), fetch->data,
+                    static_cast<std::size_t>(fetch->numBytes));
 
         std::lock_guard lock(ctx->impl->mutex);
         ctx->impl->pending_deliveries.emplace_back(std::move(ctx->req->callback), std::move(result));

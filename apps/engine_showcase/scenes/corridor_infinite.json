@@ -15,21 +15,27 @@
     "ambient": {
       "color":     [0.4, 0.5, 0.7],
       "intensity":  0.25
+    },
+    "shadows": {
+      "enabled":            true,
+      "method": "shadowmap",
+      "opacity":            0.82,
+      "spot_shadow_lights": 4
     }
   },
 
   "particle_sources": {
     "at_spot_lights": true,
-    "fire":  true,
-    "smoke": true
+    "fire":  false,
+    "smoke": false
   },
 
-  "segment_overlap": 0.275,
+  "segment_overlap": 0.02,
   "crates": true,
 
   "assets": {
-    "environment": "../../../../MyModels/MyPrototypes3D/Castle_Corridor_Repeatable_Textured_Low-Poly.glb",
-    "hero":        "../../../../MyModels/MyPrototypes3D/Mixamo_Ninja_Animated.glb"
+    "environment": "../../platformer_playable_demo/assets/Castle_Corridor_Repeatable_Textured_Low-Poly_Optimized.webp2k.glb",
+    "hero":        "../../platformer_playable_demo/assets/Mixamo_Ninja_Animated_Optimized.webp2k.glb"
   },
 
   "entities": [

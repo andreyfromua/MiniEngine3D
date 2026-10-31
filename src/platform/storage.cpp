@@ -216,6 +216,7 @@ namespace detail {
 
 std::string platform_user_data_dir(std::string_view app_name) {
 #if defined(MGL3D_PLATFORM_WEB)
+    (void)app_name;
     return "/userdata";  // MEMFS mount point; E6 replaces with IndexedDB
 #elif defined(__APPLE__) || defined(__linux__)
     const char* home = std::getenv("HOME");

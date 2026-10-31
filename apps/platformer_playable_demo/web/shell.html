@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <title>MiniEngine3D — Platformer Playable Demo</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body { margin: 0; height: 100%; background: #0b0e14; color: #cbd3e1;
+                 font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    #canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block;
+              outline: none; background: #05070c; touch-action: none; }
+    #overlay { position: fixed; inset: 0; display: flex; flex-direction: column;
+               align-items: center; justify-content: center; gap: 12px;
+               background: #0b0e14; z-index: 10; text-align: center; }
+    #overlay.hidden { display: none; }
+    #bar { width: 260px; height: 6px; border-radius: 3px; background: #1b2130; overflow: hidden; }
+    #bar > i { display: block; height: 100%; width: 0%; background: #5aa0ff; transition: width .2s; }
+    #status { font-size: 14px; opacity: .8; }
+    h1 { font-size: 16px; font-weight: 600; letter-spacing: .04em; margin: 0; }
+    .hint { position: fixed; left: 10px; bottom: 8px; font-size: 22px; opacity: .5; z-index: 5; }
+    /* Dedicated crash panel — highest layer, never auto-hidden. */
+    #crash { position: fixed; inset: 0; z-index: 99999; background: rgba(10,12,20,.96);
+             color: #ff9a9a; font-family: ui-monospace, monospace; font-size: 12px;
+             white-space: pre-wrap; overflow: auto; padding: 16px; display: none; }
+    #crash b { color: #ffd479; display: block; margin-bottom: 8px; font-size: 13px; }
+    /* On-screen touch gamepad — visual hints only (touches are handled in wasm by
+       screen zone). Shown on touch devices; never intercepts touches. */
+    #touchpad { display: none; position: fixed; inset: 0; z-index: 6; pointer-events: none; }
+    @media (pointer: coarse) { #touchpad { display: block; } }
+    .tbtn { position: fixed; bottom: 6vh; width: 68px; height: 68px; border-radius: 50%;
+            display: flex; align-items: center; justify-content: center; font-size: 30px;
+            color: #e6ecf7; background: rgba(255,255,255,.10);
+            border: 2px solid rgba(255,255,255,.28); pointer-events: none; user-select: none; }
+    /* Frame-rate counter, top-right. */
+    #fps { position: fixed; top: 8px; right: 10px; z-index: 8; pointer-events: none;
+           font: 600 12px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+           color: #8fe3a0; background: rgba(10,12,20,.5); padding: 3px 8px; border-radius: 5px; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+  <div id="fps">— fps</div>
+  <div id="touchpad">
+    <div class="tbtn" style="left:3%">◀</div>
+    <div class="tbtn" style="left:21%">▶</div>
+    <div class="tbtn" style="right:21%">✦</div>
+    <div class="tbtn" style="right:3%">▲</div>
+  </div>
+  <div id="overlay">
+    <h1>Platformer Playable Demo</h1>
+    <div id="bar"><i></i></div>
+    <div id="status">Loading…</div>
+  </div>
+  <div class="hint">Arrows: move / jump · Space: throw · Mouse + WASD: camera</div>
+  <div id="crash"></div>
+
+  <script>
+    const overlay = document.getElementById('overlay');
+    const bar     = document.querySelector('#bar > i');
+    const status  = document.getElementById('status');
+    const canvas  = document.getElementById('canvas');
+    const crashEl = document.getElementById('crash');
+
+    // Bulletproof error surface: appended to, never hidden, top layer — AND
+    // echoed to the dev HTTP server so it shows up in the terminal log (no need
+    // to read anything in the browser). Each line becomes a GET /__err?m=...
+    let crashText = '';
+    function crash(line) {
+      if (line == null) return;
+      line = String(line);
+      crashText += line + '\n';
+      crashEl.style.display = 'block';
+      crashEl.innerHTML = '<b>Engine error (copy this):</b>';
+      crashEl.appendChild(document.createTextNode(crashText));
+      overlay.classList.add('hidden');
+      // Echo to the server log, chunked so long lines are not truncated.
+      try {
+        for (let i = 0; i < line.length; i += 180) {
+          new Image().src = '/__err?m=' + encodeURIComponent(line.slice(i, i + 180)) + '&t=' + Date.now();
+        }
+      } catch (e) {}
+    }
+
+    // The engine routes ALL log levels to stderr, so only surface lines that look
+    // like genuine failures — not [info]/[warning] noise.
+    function isFatal(t) {
+      t = String(t);
+      if (/\[info\]|\[warning\]/i.test(t)) return false;
+      return /\[error\]|\berror\b|abort|failed|exception|INVALID_|version directive|shader/i.test(t);
+    }
+    for (const k of ['error', 'warn']) {
+      const orig = console[k].bind(console);
+      console[k] = (...a) => { const s = a.join(' '); try { if (isFatal(s)) crash(s); } catch(e){} orig(...a); };
+    }
+    window.addEventListener('error', (e) => crash(e.message || String(e)));
+    window.addEventListener('unhandledrejection', (e) => crash('promise: ' + (e.reason||'')));
+
+    // WebGL context loss shows up otherwise as a cryptic "shaderSource must be an
+    // instance of WebGLShader" TypeError (the GL context returns null handles once
+    // lost). Catch it explicitly: preventDefault keeps the context restorable, and
+    // we auto-reload on restore since the engine rebuilds all GL state from scratch
+    // on a fresh run. Common triggers on mobile: GPU memory pressure, tab
+    // backgrounding during load, or a stale cached .js/.wasm — a hard reload fixes
+    // the last one.
+    let ctxLost = false;
+    canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      ctxLost = true;
+      crash('WebGL context lost (GPU memory pressure, backgrounded tab, or stale ' +
+            'cache). Reloading when the browser restores it…');
+    }, false);
+    canvas.addEventListener('webglcontextrestored', () => {
+      if (ctxLost) { location.reload(); }
+    }, false);
+
+    window.addEventListener('keydown', (e) => {
+      if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+    }, { passive: false });
+
+    var Module = {
+      canvas: canvas,
+      print: (t) => console.log(t),
+      printErr: (t) => { console.error(t); },   // routed into crash() via console.error hook
+      setStatus: (t) => {
+        if (!t) { overlay.classList.add('hidden'); return; }
+        const m = t.match(/([^(]+)\((\d+(\.\d+)?)\/(\d+)\)/);
+        if (m) { bar.style.width = ((100*(+m[2])/(+m[4]))|0) + '%'; status.textContent = m[1].trim(); }
+        else { status.textContent = t; }
+      },
+      onAbort: (what) => crash('Aborted: ' + what),
+      onRuntimeInitialized: () => { overlay.classList.add('hidden'); canvas.focus(); },
+    };
+
+    // Frame-rate counter (top-right). The engine drives its loop via
+    // requestAnimationFrame on web, so the rAF rate is the true present rate.
+    (function () {
+      const el = document.getElementById('fps');
+      let frames = 0, last = performance.now();
+      function tick(now) {
+        frames++;
+        const dt = now - last;
+        if (dt >= 500) {
+          el.textContent = Math.round(frames * 1000 / dt) + ' fps';
+          frames = 0; last = now;
+        }
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+  {{{ SCRIPT }}}
+</body>
+</html>

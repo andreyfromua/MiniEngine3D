@@ -20,6 +20,9 @@ modules — those translation units are compiled into this target, and
 
 ## Run — native (development)
 
+First [supply a local character model](assets/README.md). The Mixamo Ninja and
+its custom animations are not included in a fresh clone.
+
 ```bash
 cmake -S . -B build
 cmake --build build --target platformer_playable_demo
@@ -40,6 +43,9 @@ move the camera, **F1–F8** toggle panels (native), **Esc** exits.
 Requires the Emscripten SDK (`emsdk`). Build into a separate directory and serve
 over HTTP (WASM + `emscripten_fetch` will not run from `file://`):
 
+Supply the [local character model](assets/README.md) before building; the web
+build packages it into the `.data` bundle.
+
 ```bash
 emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
 cmake --build build-web --target platformer_playable_demo
@@ -52,11 +58,15 @@ emrun build-web/apps/platformer_playable_demo/platformer_playable_demo.html
 
 ## Assets
 
-The corridor scene loads two optimized GLB models from `assets/` (referenced
-by the manifest as `../assets/*.glb`), totaling about 7.7 MiB. These are required
-runtime assets and are explicitly allowed by `assets/.gitignore` so they can be
-included in the repository. Both the native run and the web `--preload-file`
-bundle read them from this directory. The native showcase shares these models.
+The corridor scene references an environment GLB and a character GLB in `assets/`.
+The corridor is tracked; character models are local, Git-ignored inputs. The
+modified Mixamo Ninja has been excluded from the repository and its history
+because its reusable model/animation files are not licensed for unrestricted
+redistribution. See [asset setup, compatible animations, and licensing notes](assets/README.md)
+to supply your own character. The native showcase shares these paths.
+
+Native runs read the models directly. The web `--preload-file` bundle embeds the
+asset directory, including ignored local models; rebuild after changing assets.
 
 ### Known remaining web work (see the E7 plan in the milestones doc)
 
@@ -73,5 +83,5 @@ desktop and mobile (verified in headless Chrome):
 Open items:
 - **Context-loss recovery** and a real **Web Audio** device (currently stubbed on
   web).
-- The `.data` bundle is ~20 MB (mostly the 18 MB corridor GLB) — WebP-optimizing
-  the corridor model would shrink it further.
+- The `.data` bundle size depends on the supplied character and its textures;
+  keep local assets small enough for the intended browser and device.

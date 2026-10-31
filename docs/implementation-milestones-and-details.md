@@ -152,8 +152,11 @@ over reused parts, not a fork:
   dir, the manifest now references them relatively (`../assets/*.glb`), and both
   `scenes/` and `assets/` are staged via `--preload-file` into the MEMFS at their
   native paths — so the loader's synchronous `ifstream` reads resolve in-browser.
-  The `.data` bundle is ~73 MB (models are git-ignored; use LFS/fetch for a clean
-  clone).
+  The corridor is tracked; the modified Mixamo Ninja is excluded from Git and
+  history. A fresh clone needs a locally supplied character following
+  [the asset setup guide](../apps/platformer_playable_demo/assets/README.md).
+  Browser bundle size depends on the supplied assets; Git-ignored files in the
+  asset directory are still preloaded into local builds.
 - ✅ Route Emscripten HTML5 keyboard/mouse/wheel into the immutable per-tick input
   snapshot: `platform.cpp` gains a web block that defines the `ev_*` forwarders
   (GLFW-constant-free) and registers `emscripten_set_{keydown,keyup,mouse*,wheel,

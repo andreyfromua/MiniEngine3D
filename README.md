@@ -19,9 +19,11 @@ and development servers first. Cleanup preserves source files and runtime GLB
 models; rebuilding afterward requires configuring CMake again and restoring
 its fetched dependencies. Python 3 is required for the cleanup script.
 
-The three GLB files under `apps/*/assets/` are runtime inputs, not compiled
-artifacts. Include the two optimized platformer models when committing the
-demo; the showcase also references them using repository-relative paths.
+GLB files under `apps/*/assets/` are runtime inputs, not compiled artifacts.
+The modified Mixamo Ninja character is excluded from Git and must be supplied
+locally for the playable demo and showcase scenes. See
+[character setup and redistribution notes](apps/platformer_playable_demo/assets/README.md).
+Cleanup preserves these local models.
 
 ## Native build
 
@@ -61,9 +63,13 @@ cmake --build build/native-debug --target particle_lab
 
 Interactive engine showcase demonstrating the full public API surface: model loading, skeletal animation, PBR lighting, particle effects, material/quality control, and live diagnostics. Requires a display. Dear ImGui panels are available on native builds.
 
+The configured scenes require a locally supplied character; follow the
+[character setup instructions](apps/platformer_playable_demo/assets/README.md)
+before launching them.
+
 ```sh
 cmake --build build/native-debug --target engine_showcase
-# Run with default fallback geometry (no model file needed):
+# Run the configured scene after supplying its local character:
 ./build/native-debug/apps/engine_showcase/engine_showcase
 # Load a GLB model:
 ./build/native-debug/apps/engine_showcase/engine_showcase --model path/to/model.glb

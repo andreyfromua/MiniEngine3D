@@ -1,4 +1,4 @@
-# Keep only the two runtime models referenced by the scene manifests.
+# Character models, including the modified Mixamo Ninja, are local inputs only.
+# Keep the corridor exception; do not add exceptions for restricted assets.
 *.glb
 !Castle_Corridor_Repeatable_Textured_Low-Poly_Optimized.webp2k.glb
-!Mixamo_Ninja_Animated_Optimized.webp2k.glb

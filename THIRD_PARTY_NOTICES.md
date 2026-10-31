@@ -9,3 +9,11 @@ E0 uses the following pinned runtime/build dependencies. Their types do not appe
 | Emscripten SDK | 5.0.3 | MIT and bundled component licenses | https://github.com/emscripten-core/emsdk |
 
 Release packaging must include the exact license texts from the resolved dependency revisions. The engine project's own distribution license remains a project-owner decision and is not implied by these notices.
+
+## Demo character assets
+
+The modified Mixamo Ninja character and its bundled animations are excluded from
+Git and history. They must not be treated as project-owned, freely redistributable
+assets. Users supply their own local character under its applicable terms; see
+[character setup and Mixamo distribution references](apps/platformer_playable_demo/assets/README.md).
+This exclusion does not establish a license for the other bundled models.

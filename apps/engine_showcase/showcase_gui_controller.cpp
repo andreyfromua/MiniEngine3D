@@ -371,12 +371,32 @@ void ShowcaseGuiController::draw_lighting_panel(DrawContext& ctx) {
     }
 
     ImGui::Separator();
-    ImGui::TextUnformatted("Stencil Shadows");
+    ImGui::TextUnformatted("Shadows");
     bool shadow_dirty = false;
-    shadow_dirty |= ImGui::Checkbox("Shadow Volumes", &shadow_volumes.enabled);
+    shadow_dirty |= ImGui::Checkbox("Enable Shadows", &shadow_volumes.enabled);
     if (shadow_volumes.enabled) {
-        shadow_dirty |= ImGui::SliderFloat("Shadow Opacity", &shadow_volumes.opacity, 0.0f, 0.85f);
-        shadow_dirty |= ImGui::SliderFloat("Volume Length", &shadow_volumes.extrusion_distance, 5.0f, 150.0f);
+        const char* method_names[] = {"Stencil Volumes", "Planar Projected (fast)",
+                                      "Shadow Map (walls too)"};
+        int method_idx = static_cast<int>(shadow_volumes.method);
+        if (ImGui::Combo("Method", &method_idx, method_names,
+                         IM_ARRAYSIZE(method_names))) {
+            shadow_volumes.method = static_cast<mgl3d::ShadowMethod>(method_idx);
+            shadow_dirty = true;
+        }
+        const bool planar = shadow_volumes.method == mgl3d::ShadowMethod::PlanarProjected;
+        const bool shadow_map = shadow_volumes.method == mgl3d::ShadowMethod::ShadowMap;
+        if (planar) {
+            ImGui::TextDisabled("(fast; shadows fall on the floor only)");
+        } else if (shadow_map) {
+            ImGui::TextDisabled("(casts on walls & floor; nearest light only)");
+        }
+        // Shadow-map darkness comes from the lit shader, not an overlay opacity.
+        if (!shadow_map) {
+            shadow_dirty |= ImGui::SliderFloat("Shadow Opacity", &shadow_volumes.opacity, 0.0f, 0.85f);
+        }
+        if (!planar && !shadow_map) {
+            shadow_dirty |= ImGui::SliderFloat("Volume Length", &shadow_volumes.extrusion_distance, 5.0f, 150.0f);
+        }
         int spot_shadow_count = static_cast<int>(shadow_volumes.max_shadowed_spot_lights);
         if (ImGui::SliderInt("Spot Shadow Lights", &spot_shadow_count, 0, static_cast<int>(kMaxSpotLights))) {
             shadow_volumes.max_shadowed_spot_lights =
@@ -498,15 +518,31 @@ void ShowcaseGuiController::draw_particle_panel(DrawContext& ctx) {
     auto& particles = services.particles();
     auto& particle_fx = ctx.particles;
 
+    // Master on/off for the fire+smoke source emitters (off by default).
+    bool fire_on  = particle_fx.fire_enabled();
+    bool smoke_on = particle_fx.smoke_enabled();
+    bool any_on   = fire_on || smoke_on;
+    if (ImGui::Checkbox("Enable Particles", &any_on)) {
+        particle_fx.set_fire_enabled(any_on);
+        particle_fx.set_smoke_enabled(any_on);
+        fire_on = smoke_on = any_on;
+    }
+
     ImGui::Separator();
     ImGui::TextUnformatted("Fire");
+    if (ImGui::Checkbox("Emit##fire", &fire_on)) { particle_fx.set_fire_enabled(fire_on); }
+    ImGui::BeginDisabled(!fire_on);
     ImGui::SliderFloat("Intensity##fire", &particle_fx.fire_intensity(), 0.0f, 3.0f);
     if (ImGui::IsItemDeactivatedAfterEdit()) { particle_fx.mark_fire_dirty(); }
+    ImGui::EndDisabled();
 
     ImGui::Separator();
     ImGui::TextUnformatted("Smoke");
+    if (ImGui::Checkbox("Emit##smoke", &smoke_on)) { particle_fx.set_smoke_enabled(smoke_on); }
+    ImGui::BeginDisabled(!smoke_on);
     ImGui::SliderFloat("Density##smoke", &particle_fx.smoke_density(), 0.0f, 3.0f);
     if (ImGui::IsItemDeactivatedAfterEdit()) { particle_fx.mark_smoke_dirty(); }
+    ImGui::EndDisabled();
 
     ImGui::Separator();
     ImGui::TextUnformatted("Sparks");

@@ -190,6 +190,12 @@ public:
 private:
     static bool compile(GLenum type, const char* src, GLuint& out, std::string& log) {
         out = glCreateShader(type);
+        if (out == 0) {
+            // Null shader => WebGL context lost / not current; glShaderSource would
+            // throw. Report as a compile failure instead of crashing.
+            log = "glCreateShader returned 0 (WebGL context lost?)";
+            return false;
+        }
         glShaderSource(out, 1, &src, nullptr);
         glCompileShader(out);
         GLint ok = GL_FALSE;

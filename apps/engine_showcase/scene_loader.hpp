@@ -78,8 +78,8 @@ struct ManifestLight {
 // origin source). Fire/smoke stacks are placed at the chosen anchor points.
 struct ParticleSourcesConfig {
     bool at_spot_lights{false};  // place a source at every spot light position
-    bool fire{true};             // emit the layered fire effect
-    bool smoke{true};            // emit the rising smoke effect
+    bool fire{false};            // emit the layered fire effect (off by default)
+    bool smoke{false};           // emit the rising smoke effect (off by default)
 };
 
 struct SceneManifest {
@@ -87,6 +87,11 @@ struct SceneManifest {
     DirectionalLight dir_light;
     AmbientLight     amb_light;
     bool             has_lights{false};
+
+    // Shadow settings from the scene's "lights.shadows" block. Applied only when
+    // has_shadow is set; otherwise the engine defaults stand.
+    ShadowVolumeSettings shadow;
+    bool             has_shadow{false};
     ParticleSourcesConfig particle_sources;  // data-driven fire/smoke placement
 
     // Punctual lights embedded in the loaded models (KHR_lights_punctual).

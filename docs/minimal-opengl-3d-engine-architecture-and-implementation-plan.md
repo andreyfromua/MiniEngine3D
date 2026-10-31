@@ -27,7 +27,7 @@ appear in a public signature.
 | **Adapters** | Window/context, input, files, storage, audio device. Wrap GLFW/GLAD, Emscripten/WebGL2, miniaudio, stb, cgltf — kept strictly private. |
 | **Runtime resources** | Renderer, assets, animation, particles, audio. Own resource creation, typed handles, queues, and backend lifetime. |
 | **Spatial composition** | Scene graph, paths, curves/tweens, collision, quality. Compose public handles without owning backends. |
-| **Presentation & apps** | UI/debug layer and standalone applications (showcase, laboratories). Use only public engine modules. |
+| **Presentation & apps** | UI/debug layer and standalone applications: the native `engine_showcase` laboratory, plus the planned single-scene `platformer_playable_demo` — the WebGL2/browser target, assembled by reusing showcase gameplay modules rather than forking them. Use only public engine modules. |
 
 ### 1.2 Ownership & Lifetime
 
@@ -136,8 +136,23 @@ responsibilities, explicit ownership, and narrow public contracts.
   intensity in candela; it is normalized to a radiometric-scale value (dividing
   out the 683 lm/W luminous-efficacy constant) so Blender-authored brightness
   reads correctly under inverse-square + tonemapping.
-- **Shadows.** A depth-map shadow pass with 3×3 PCF filtering is available as a
-  shader variant.
+- **Shadows.** Three interchangeable techniques sit behind one `IShadowTechnique`
+  **Strategy**, picked from the active shadow method by a **factory** and
+  selectable at runtime (UI) or per scene (JSON):
+  - **Stencil shadow volumes** — silhouette extrusion darkened through the stencil
+    buffer; casts on any surface but the most expensive.
+  - **Planar projected shadows** — caster hulls flattened onto the ground plane;
+    cheapest, but shadows land on the floor only.
+  - **Shadow mapping** (default) — renders one depth map per shadow-casting light
+    into a depth **texture-array atlas** and compares with 3×3 PCF in the lit
+    shader, so every light shadows the casters it lights. The lights that receive
+    a map are chosen **camera-independently** by proximity to the casters (a
+    skinned character is located from its skinned hull, since its world position
+    lives in the joint palette rather than a static bound).
+  Shadowing is applied **multiplicatively**, so a shadowed surface darkens toward
+  the same tone as an unlit one instead of a flat grey overlay. GLSL array sizes
+  (max shadow maps, max spot lights) are injected from single authoritative C++
+  constants at shader-preprocess time.
 
 ### 2.3 Scene Graph
 
@@ -237,9 +252,9 @@ responsibilities, explicit ownership, and narrow public contracts.
   because imported skeletons may encode model-to-skeleton orientation and action
   pose on that joint.
 - **Runtime selection.** The showcase exposes an ImGui control to switch between
-  strategies at runtime. Switching strategies also switches the animator's
-  root-motion policy so disabled strategies do not continue producing movement
-  requests.
+  strategies at runtime; `PathRunRootJump` is the default. Switching strategies
+  also switches the animator's root-motion policy so disabled strategies do not
+  continue producing movement requests.
 
 ### 2.7 Paths & Curves
 
@@ -279,7 +294,8 @@ responsibilities, explicit ownership, and narrow public contracts.
   decorative-culling for reduced-atmosphere mode.
 - **Showcase usage:** fire + smoke sources are placed data-drivenly at spot-light
   positions, distance-culled when off-screen, and budget-scaled to bound total
-  particle/fillrate cost.
+  particle/fillrate cost. Effects are **off by default** and turned on/off at
+  runtime from the UI (a master toggle plus per-effect fire/smoke controls).
 
 ### 2.10 Audio
 

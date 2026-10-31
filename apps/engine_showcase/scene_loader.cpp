@@ -612,6 +612,37 @@ SceneManifest SceneLoader::load(const std::string& manifest_path,
             m.amb_light.color     = {col[0], col[1], col[2], 1.0f};
             m.amb_light.intensity = intensity;
         }
+
+        const char* shp = jfind(ls, le, "shadows");
+        if (shp && *shp == '{') {
+            const char *ss2, *se2;
+            jblock_bounds(shp, &ss2, &se2);
+            const char* vp;
+            m.shadow = ShadowVolumeSettings{};  // start from engine defaults
+            if ((vp = jfind(ss2, se2, "enabled"))) { jread_bool(vp, m.shadow.enabled); }
+            if ((vp = jfind(ss2, se2, "method"))) {
+                std::string method;
+                jread_str(vp, method);
+                if (method == "planar" || method == "planar_projected") {
+                    m.shadow.method = ShadowMethod::PlanarProjected;
+                } else if (method == "shadowmap" || method == "shadow_map") {
+                    m.shadow.method = ShadowMethod::ShadowMap;
+                } else {
+                    m.shadow.method = ShadowMethod::StencilVolumes;
+                }
+            }
+            if ((vp = jfind(ss2, se2, "opacity"))) { jread_float(vp, m.shadow.opacity); }
+            if ((vp = jfind(ss2, se2, "extrusion_distance"))) {
+                jread_float(vp, m.shadow.extrusion_distance);
+            }
+            int spot_shadows = static_cast<int>(m.shadow.max_shadowed_spot_lights);
+            if ((vp = jfind(ss2, se2, "spot_shadow_lights"))) {
+                jread_int(vp, spot_shadows);
+                m.shadow.max_shadowed_spot_lights =
+                    static_cast<std::uint32_t>(std::max(spot_shadows, 0));
+            }
+            m.has_shadow = true;
+        }
     }
 
     // ---- Camera -------------------------------------------

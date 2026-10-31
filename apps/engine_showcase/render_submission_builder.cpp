@@ -1,5 +1,7 @@
 #include "render_submission_builder.hpp"
 
+#include <memory>
+
 void RenderSubmissionBuilder::append_scene_entities(
     const SceneManifest& manifest,
     EngineServices& services,
@@ -9,16 +11,17 @@ void RenderSubmissionBuilder::append_scene_entities(
         const ModelResource* res = services.assets().model(inst.model_handle);
         if (!res) { continue; }
 
-        std::vector<Mat4> joint_palette;
+        std::shared_ptr<std::vector<Mat4>> joint_palette;
         if (inst.has_skin && services.animators().animator_valid(inst.animator)) {
             auto& anim = services.animators();
             const std::uint32_t jcount = anim.joint_palette_count(inst.animator);
             const JointPaletteEntry* pal = anim.joint_palette(inst.animator);
             if (pal && jcount > 0) {
-                joint_palette.resize(jcount);
+                joint_palette = std::make_shared<std::vector<Mat4>>();
+                joint_palette->resize(jcount);
                 for (std::uint32_t ji = 0; ji < jcount; ++ji) {
                     const JointPaletteEntry& e = pal[ji];
-                    joint_palette[ji] = Mat4{
+                    (*joint_palette)[ji] = Mat4{
                         Vec4{e.row0.x, e.row1.x, e.row2.x, 0.0f},
                         Vec4{e.row0.y, e.row1.y, e.row2.y, 0.0f},
                         Vec4{e.row0.z, e.row1.z, e.row2.z, 0.0f},
@@ -59,7 +62,7 @@ void RenderSubmissionBuilder::append_scene_entities(
             sub.world_bounds = world_bounds;
             sub.visible = true;
             sub.casts_shadow = inst.player_controlled || inst.has_skin || inst.follower.is_valid();
-            sub.joint_palette = joint_palette;
+            sub.joint_palette_ref = joint_palette;
             submissions.push_back(std::move(sub));
         }
     }

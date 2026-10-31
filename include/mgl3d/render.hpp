@@ -465,12 +465,28 @@ struct PostProcessingProfile {
     FogSettings  fog{};
 };
 
-// Optional stencil shadow-volume pass. Disabled by default; when enabled, the
-// renderer builds finite silhouette volumes for visible triangle meshes using
-// the active directional and punctual lights, then darkens pixels marked in
-// stencil.
+// Shadow-casting technique selectable at runtime.
+enum class ShadowMethod : std::uint32_t {
+    // Stencil shadow volumes: silhouette extrusion darkened via stencil. Highest
+    // quality (shadows land on any surface) but expensive - CPU silhouette
+    // extraction plus heavy fill-rate overdraw.
+    StencilVolumes = 0,
+    // Planar projected shadows: caster hulls flattened onto the ground plane.
+    // Much cheaper (no silhouette work, tiny draw) but shadows only fall on the
+    // floor, not on walls or other geometry.
+    PlanarProjected = 1,
+    // Shadow mapping: render scene depth from the dominant light once, then
+    // compare in the lit shader. Casts on every surface (walls included),
+    // GPU-bound, and cheaper than stencil volumes.
+    ShadowMap = 2,
+};
+
+// Optional shadow pass. Disabled by default; when enabled, the renderer casts
+// shadows for visible triangle meshes using the active directional and punctual
+// lights via the selected ShadowMethod.
 struct ShadowVolumeSettings {
     bool enabled{false};
+    ShadowMethod method{ShadowMethod::StencilVolumes};
     float opacity{0.42f};
     float extrusion_distance{50.0f};
     std::uint32_t max_volume_vertices{200000u};
@@ -533,7 +549,8 @@ struct RenderSubmission {
     bool casts_shadow{true};
     float depth{0.0f};  // computed during view build
     PerObjectOverride overrides{};
-    std::vector<Mat4> joint_palette;  // non-empty → skinned mesh
+    std::vector<Mat4> joint_palette;  // inline fallback; non-empty -> skinned mesh
+    std::shared_ptr<const std::vector<Mat4>> joint_palette_ref{};  // shared transient palette
 };
 
 struct RenderCounters {

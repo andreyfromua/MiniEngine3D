@@ -113,7 +113,7 @@ TEST_CASE("shadow fragment preprocesses inside standard with WITH_SHADOW define"
     Status s = renderer.preprocess_shader(
         "mgl3d.standard.frag", ShaderStage::Fragment, variant, false, out);
     CHECK(s.is_ok());
-    CHECK(out.find("sample_shadow_pcf") != std::string::npos);
+    CHECK(out.find("sample_shadow_atlas_pcf") != std::string::npos);
 }
 
 TEST_CASE("preprocessor outputs WebGL2 prologue when web=true") {

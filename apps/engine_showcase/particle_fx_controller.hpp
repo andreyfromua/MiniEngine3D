@@ -35,6 +35,17 @@ public:
     void mark_fire_dirty() noexcept { fire_needs_rebuild_ = true; }
     void mark_smoke_dirty() noexcept { smoke_needs_rebuild_ = true; }
 
+    // Runtime on/off for the fire/smoke source emitters. Toggling flags the stack
+    // for rebuild, picked up by rebuild_pending() next frame.
+    [[nodiscard]] bool fire_enabled() const noexcept { return src_emit_fire_; }
+    [[nodiscard]] bool smoke_enabled() const noexcept { return src_emit_smoke_; }
+    void set_fire_enabled(bool on) noexcept {
+        if (on != src_emit_fire_) { src_emit_fire_ = on; fire_needs_rebuild_ = true; }
+    }
+    void set_smoke_enabled(bool on) noexcept {
+        if (on != src_emit_smoke_) { src_emit_smoke_ = on; smoke_needs_rebuild_ = true; }
+    }
+
     [[nodiscard]] unsigned fire_live_count(const ParticleSystem& particles) const;
     [[nodiscard]] unsigned smoke_live_count(const ParticleSystem& particles) const;
 

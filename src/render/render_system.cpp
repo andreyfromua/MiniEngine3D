@@ -1,10 +1,14 @@
 #include <mgl3d/render.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -154,6 +158,11 @@ struct MeshRecord {
         std::vector<Vec4> weights;
         std::vector<Face> faces;
         std::vector<Edge> edges;
+        // Indices into `positions` of the extreme (convex-hull) vertices, found
+        // once at build time via support directions. Planar drop shadows only
+        // need these: the 2D projected hull is always a subset of the 3D hull
+        // vertices, so projecting them yields the same footprint far cheaper.
+        std::vector<std::uint32_t> hull_indices;
     } shadow_source;
 };
 
@@ -164,11 +173,348 @@ struct PendingDraw {
     MeshIndexType          index_type{MeshIndexType::None};
     Mat4                   transform{Mat4::identity()};
     MaterialInstanceHandle material_instance{};
-    std::vector<Mat4>      joint_palette;     // non-empty → skinned
+    std::vector<Mat4>      joint_palette;     // inline fallback; non-empty -> skinned
+    std::shared_ptr<const std::vector<Mat4>> joint_palette_ref{};
     MeshHandle             mesh{};
     RenderQueueId          queue{RenderQueueId::Opaque};
     Aabb                   world_bounds{};
     bool                   casts_shadow{true};
+};
+
+const std::vector<Mat4>& draw_joint_palette(const PendingDraw& pd) noexcept {
+    if (pd.joint_palette_ref) { return *pd.joint_palette_ref; }
+    return pd.joint_palette;
+}
+
+// --- Skinning joint palette delivered as a bone texture -----
+// Mobile GLES3/WebGL2 guarantees only MAX_VERTEX_UNIFORM_VECTORS == 256, so a
+// mat4[128] joint array (512 vectors) overflows the vertex uniform budget and the
+// program fails to link ("uniforms count exceeds MAX_VERTEX_UNIFORM_VECTORS").
+// Instead the palette is uploaded into an RGBA32F texture (4 texels per joint, one
+// per matrix column) and texelFetch'd in the vertex shader — bounded by
+// MAX_VERTEX_TEXTURE_IMAGE_UNITS (>= 16 everywhere), not the uniform-vector limit.
+// Texel layout: (column c, row i) == column c of joint i's matrix.
+constexpr int k_joint_texture_unit = 6;  // material slots use 0-4, shadow atlas 7
+
+void upload_joint_palette_texture(unsigned int& tex, int sampler_loc,
+                                  const std::vector<Mat4>& palette) noexcept {
+    if (palette.empty()) { return; }
+    if (tex == 0) { glGenTextures(1, &tex); }
+    glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + k_joint_texture_unit));
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4,
+                 static_cast<GLsizei>(palette.size()), 0, GL_RGBA, GL_FLOAT,
+                 reinterpret_cast<const float*>(palette.data()));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (sampler_loc >= 0) { glUniform1i(sampler_loc, k_joint_texture_unit); }
+    glActiveTexture(GL_TEXTURE0);
+}
+
+// ============================================================
+// Shadow mapping (ShadowMethod::ShadowMap)
+// ============================================================
+// One depth map per shadow-casting light, so every torch shadows the casters it
+// lights - not just a single chosen light. Decomposed with GoF patterns:
+//   * Strategy  - IShadowProjector: how a light maps the world into its shadow
+//                 clip space (perspective for spots, orthographic for the sun).
+//   * Factory   - ShadowProjectorFactory: builds the right projector per light.
+//   * RAII       - ShadowAtlas: owns the GL depth texture-array + framebuffer.
+//   * Facade     - ShadowMapPass: orchestrates light selection, the depth passes,
+//                 and hands back exactly the data the lit shader must sample.
+
+inline constexpr int kMaxShadowMaps = 4;
+
+// The world-space sphere a shadow map must cover.
+struct ShadowFocus {
+    Vec3  center{};
+    float radius{1.0f};
+};
+
+// --- Strategy: how one light projects the world into its shadow clip space ---
+class IShadowProjector {
+public:
+    virtual ~IShadowProjector() = default;
+    // Index into the shader's spot array this projector shadows, or -1 = directional.
+    [[nodiscard]] virtual int  spot_index() const noexcept = 0;
+    [[nodiscard]] virtual Mat4 view_proj(const ShadowFocus& focus) const noexcept = 0;
+};
+
+class SpotShadowProjector final : public IShadowProjector {
+public:
+    SpotShadowProjector(int spot_index, Vec3 position, Vec3 direction,
+                        float outer_cone, float range, float default_far) noexcept
+        : spot_index_(spot_index), position_(position), direction_(normalize(direction)),
+          outer_cone_(outer_cone), range_(range), default_far_(default_far) {}
+
+    int spot_index() const noexcept override { return spot_index_; }
+    Mat4 view_proj(const ShadowFocus&) const noexcept override {
+        const Vec3 up   = std::abs(direction_.y) > 0.99f ? Vec3{0.0f, 0.0f, 1.0f}
+                                                         : Vec3{0.0f, 1.0f, 0.0f};
+        const float fovy = std::min(std::max(2.0f * outer_cone_ * 1.1f, 0.35f), 2.7f);
+        const float far  = range_ > 0.0f ? range_ : std::max(default_far_, 20.0f);
+        const float near = std::max(far * 0.02f, 0.05f);
+        return make_perspective(fovy, 1.0f, near, far)
+             * look_at(position_, position_ + direction_, up);
+    }
+private:
+    int   spot_index_;
+    Vec3  position_, direction_;
+    float outer_cone_, range_, default_far_;
+};
+
+class DirectionalShadowProjector final : public IShadowProjector {
+public:
+    explicit DirectionalShadowProjector(Vec3 direction) noexcept
+        : direction_(normalize(direction)) {}
+
+    int spot_index() const noexcept override { return -1; }
+    Mat4 view_proj(const ShadowFocus& focus) const noexcept override {
+        const Vec3 up  = std::abs(direction_.y) > 0.99f ? Vec3{0.0f, 0.0f, 1.0f}
+                                                        : Vec3{0.0f, 1.0f, 0.0f};
+        const float r  = std::max(focus.radius, 1.0f);
+        const Vec3 eye = focus.center - direction_ * (r * 2.0f + 1.0f);
+        return make_orthographic(-r - 1.0f, r + 1.0f, -r - 1.0f, r + 1.0f, 0.05f, r * 4.0f + 2.0f)
+             * look_at(eye, focus.center, up);
+    }
+private:
+    Vec3 direction_;
+};
+
+// --- Factory: build the projector appropriate to a given light ---------------
+class ShadowProjectorFactory {
+public:
+    static std::unique_ptr<IShadowProjector> for_spot(int spot_index, const SpotLight& s,
+                                                      float default_far) {
+        return std::make_unique<SpotShadowProjector>(spot_index, s.position, s.direction,
+                                                     s.outer_cone, s.range, default_far);
+    }
+    static std::unique_ptr<IShadowProjector> for_directional(const DirectionalLight& d) {
+        return std::make_unique<DirectionalShadowProjector>(d.direction);
+    }
+};
+
+// --- RAII: GL depth texture-array + framebuffer for the shadow atlas ----------
+class ShadowAtlas {
+public:
+    ShadowAtlas() = default;
+    ~ShadowAtlas() { release(); }
+    ShadowAtlas(const ShadowAtlas&) = delete;
+    ShadowAtlas& operator=(const ShadowAtlas&) = delete;
+
+    // Allocate (or reuse) storage for `layers` maps of dim x dim. Returns false if
+    // the depth framebuffer is not complete on this GL implementation.
+    bool ensure(int dim, int layers) noexcept {
+        if (dim <= 0 || layers <= 0) { return false; }
+        if (tex_ != 0 && dim_ == dim && layers_ == layers) { return true; }
+        release();
+
+        glGenTextures(1, &tex_);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, tex_);
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT24, dim, dim, layers, 0,
+                     GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+
+        glGenFramebuffers(1, &fbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, tex_, 0, 0);
+#if defined(MGL3D_PLATFORM_WEB)
+        const GLenum none_buf = GL_NONE;
+        glDrawBuffers(1, &none_buf);
+#else
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+#endif
+        const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            fprintf(stderr, "[mgl3d] shadow atlas FBO incomplete (0x%04x)\n", status);
+            release();
+            return false;
+        }
+        dim_ = dim;
+        layers_ = layers;
+        return true;
+    }
+
+    // Bind the framebuffer with `layer` as its depth attachment.
+    void bind_layer(int layer) const noexcept {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, tex_, 0, layer);
+    }
+
+    [[nodiscard]] GLuint texture() const noexcept { return tex_; }
+    [[nodiscard]] int    dim() const noexcept { return dim_; }
+    [[nodiscard]] bool   valid() const noexcept { return tex_ != 0 && fbo_ != 0; }
+
+    void release() noexcept {
+        if (fbo_ != 0) { glDeleteFramebuffers(1, &fbo_); fbo_ = 0; }
+        if (tex_ != 0) { glDeleteTextures(1, &tex_); tex_ = 0; }
+        dim_ = 0;
+        layers_ = 0;
+    }
+private:
+    GLuint fbo_{0}, tex_{0};
+    int    dim_{0}, layers_{0};
+};
+
+// --- Facade: selects lights, renders their depth maps, exposes shader data ----
+class ShadowMapPass {
+public:
+    // Everything the lit shader needs to sample the maps this frame.
+    struct Binding {
+        int    count{0};                                 // active layers
+        GLuint atlas_texture{0};
+        int    dir_layer{-1};                            // layer of the directional light, or -1
+        std::array<int, kMaxSpotLights>   spot_layer{};  // per spot -> layer, or -1
+        std::array<Mat4, kMaxShadowMaps>  view_proj{};   // world->clip, per layer
+        [[nodiscard]] bool active() const noexcept { return count > 0 && atlas_texture != 0; }
+    };
+
+    using MeshLookup = std::function<const MeshRecord*(const MeshHandle&)>;
+
+    // Render up to `max_maps` depth maps (clamped to kMaxShadowMaps) for the lights
+    // nearest the casters, and return the sampling data. `default_far` is the spot
+    // far plane fallback when a spot has no explicit range.
+    Binding render(int dim, int max_maps, float default_far,
+                   const DirectionalLight& dir, const std::vector<SpotLight>& spots,
+                   const std::vector<PendingDraw>& casters, const MeshLookup& lookup);
+
+    void release() noexcept {
+        atlas_.release();
+        if (prog_static_ != 0)  { glDeleteProgram(prog_static_);  prog_static_ = 0; }
+        if (prog_skinned_ != 0) { glDeleteProgram(prog_skinned_); prog_skinned_ = 0; }
+        if (joint_tex_ != 0)    { glDeleteTextures(1, &joint_tex_); joint_tex_ = 0; }
+        u_static_vp_ = u_static_model_ = -1;
+        u_skin_vp_ = u_skin_model_ = u_skin_joints_ = -1;
+    }
+
+private:
+    bool ensure_programs() noexcept;
+    void draw_caster_depth(const Mat4& view_proj, const std::vector<PendingDraw>& casters,
+                           const MeshLookup& lookup) noexcept;
+    // World-space centre of a caster, skinning its hull vertices so skinned
+    // characters (whose position lives in the joint palette) are located correctly.
+    static bool caster_world_center(const PendingDraw& pd, const MeshLookup& lookup,
+                                    Vec3& out_center);
+
+    ShadowAtlas atlas_;
+    GLuint prog_static_{0};
+    GLuint prog_skinned_{0};
+    GLuint joint_tex_{0};   // bone texture for skinned casters (see upload_joint_palette_texture)
+    GLint  u_static_vp_{-1}, u_static_model_{-1};
+    GLint  u_skin_vp_{-1}, u_skin_model_{-1}, u_skin_joints_{-1};
+};
+
+// ============================================================
+// Shadow technique Strategy (unifies all three ShadowMethods)
+// ============================================================
+// Every shadow algorithm implements IShadowTechnique and hooks into the frame at
+// the phase it needs: forward techniques (shadow mapping) render depth in
+// prepare() and bind per-draw uniforms in bind(); overlay techniques (stencil /
+// planar) draw a post-geometry pass in render(). A factory picks the concrete
+// strategy from ShadowMethod, so the renderer holds one polymorphic pointer and
+// never branches on the method again.
+
+// Per-frame inputs every technique may need (references stay valid for the frame).
+struct ShadowContext {
+    const ShadowVolumeSettings&     settings;
+    const QualitySettings&          quality;
+    int                             render_mode;   // 0=wire 1=solid 2=textured 3=fullPBR
+    Mat4                            view_proj;
+    const DirectionalLight&         directional;
+    const std::vector<SpotLight>&   spots;
+    const std::vector<PendingDraw>& casters;
+    ShadowMapPass::MeshLookup       mesh_lookup;
+    RenderCounters&                 counters;
+};
+
+class IShadowTechnique {
+public:
+    virtual ~IShadowTechnique() = default;
+    // Before the main geometry pass (forward techniques render their maps here).
+    virtual void prepare(const ShadowContext&) {}
+    // Per lit-program bind during geometry (forward techniques set their uniforms).
+    virtual void bind(GLuint /*program*/) const {}
+    // Should the lit shader use its WITH_SHADOW variant this frame?
+    [[nodiscard]] virtual bool forward_active() const noexcept { return false; }
+    // After the main geometry pass (overlay techniques draw here).
+    virtual void render(const ShadowContext&) {}
+    // Release any GL resources (called while the context is still valid).
+    virtual void release() noexcept {}
+};
+
+// --- Forward technique: shadow mapping (wraps ShadowMapPass). ------------------
+class ShadowMapTechnique final : public IShadowTechnique {
+public:
+    void prepare(const ShadowContext& ctx) override;
+    void bind(GLuint program) const override;
+    [[nodiscard]] bool forward_active() const noexcept override { return binding_.active(); }
+    void release() noexcept override { pass_.release(); binding_ = ShadowMapPass::Binding{}; }
+private:
+    ShadowMapPass          pass_;
+    ShadowMapPass::Binding binding_{};
+};
+
+// --- Overlay techniques: stencil volumes and planar projection. ---------------
+// They share the entire silhouette/volume + planar-hull renderer; only whether
+// the volume geometry is built (stencil) or skipped (planar) differs, so the two
+// concrete strategies are one-liners over this base.
+class OverlayShadowTechnique : public IShadowTechnique {
+public:
+    explicit OverlayShadowTechnique(bool planar_only) noexcept : planar_only_(planar_only) {}
+    void render(const ShadowContext& ctx) override;
+    void release() noexcept override;
+protected:
+    void init_resources() noexcept;
+
+    bool planar_only_;
+    bool   shadow_stencil_checked{false};
+    bool   shadow_stencil_supported{false};
+    GLuint shadow_volume_vao{0};
+    GLuint shadow_volume_vbo{0};
+    GLuint shadow_volume_program{0};
+    GLuint shadow_overlay_vao{0};
+    GLuint shadow_overlay_program{0};
+    GLint  shadow_volume_vp_uniform{-1};
+    GLint  shadow_volume_opacity_uniform{-1};
+    GLint  shadow_overlay_opacity_uniform{-1};
+    std::vector<Vec3> shadow_volume_vertices;
+    std::vector<Vec3> shadow_planar_vertices;
+    std::vector<Vec3> shadow_world_positions;
+    std::vector<Vec3> shadow_hull_positions;
+    std::vector<Vec2> shadow_projected_points;
+    std::vector<Vec2> shadow_projected_hull;
+    std::vector<unsigned char> shadow_face_facing;
+};
+
+class StencilShadowTechnique final : public OverlayShadowTechnique {
+public:
+    StencilShadowTechnique() noexcept : OverlayShadowTechnique(false) {}
+};
+
+class PlanarShadowTechnique final : public OverlayShadowTechnique {
+public:
+    PlanarShadowTechnique() noexcept : OverlayShadowTechnique(true) {}
+};
+
+// --- Factory: pick the concrete strategy for a ShadowMethod. -------------------
+class ShadowTechniqueFactory {
+public:
+    static std::unique_ptr<IShadowTechnique> create(ShadowMethod method) {
+        switch (method) {
+            case ShadowMethod::PlanarProjected: return std::make_unique<PlanarShadowTechnique>();
+            case ShadowMethod::ShadowMap:       return std::make_unique<ShadowMapTechnique>();
+            case ShadowMethod::StencilVolumes:
+            default:                            return std::make_unique<StencilShadowTechnique>();
+        }
+    }
 };
 
 struct TextureRecord {
@@ -225,7 +571,7 @@ struct RenderSystem::Impl {
     AmbientLight     ambient_light{};
     std::vector<SpotLight> spot_lights{};
     float            time_seconds{0.0f};
-    float            spot_flicker{1.0f};
+    float            spot_flicker{0.5f};
 
     // Last view-projection matrix submitted via build_view(); identity until first call.
     Mat4 last_view_proj{Mat4::identity()};
@@ -268,23 +614,15 @@ struct RenderSystem::Impl {
     GLuint debug_line_vao{0};
     GLuint debug_line_vbo{0};
 
+    // Bone texture for skinned geometry in the main lit pass (see
+    // upload_joint_palette_texture); created lazily on first skinned draw.
+    GLuint joint_texture_{0};
+
     ShadowVolumeSettings shadow_volume_settings{};
-    bool shadow_stencil_checked{false};
-    bool shadow_stencil_supported{false};
-    GLuint shadow_volume_vao{0};
-    GLuint shadow_volume_vbo{0};
-    GLuint shadow_volume_program{0};
-    GLuint shadow_overlay_vao{0};
-    GLuint shadow_overlay_program{0};
-    GLint shadow_volume_vp_uniform{-1};
-    GLint shadow_volume_opacity_uniform{-1};
-    GLint shadow_overlay_opacity_uniform{-1};
-    std::vector<Vec3> shadow_volume_vertices;
-    std::vector<Vec3> shadow_planar_vertices;
-    std::vector<Vec3> shadow_world_positions;
-    std::vector<Vec2> shadow_projected_points;
-    std::vector<Vec2> shadow_projected_hull;
-    std::vector<unsigned char> shadow_face_facing;
+    // Active shadow strategy, chosen by the factory from the current ShadowMethod
+    // and swapped when the method changes. All three algorithms live behind it.
+    std::unique_ptr<IShadowTechnique> shadow_technique_;
+    ShadowMethod shadow_technique_method_{ShadowMethod::StencilVolumes};
 
     // Cached separate matrices for particle billboard uniforms
     Mat4 last_view_matrix{Mat4::identity()};
@@ -295,14 +633,17 @@ struct RenderSystem::Impl {
     unsigned int geo_program_{0};
     int          geo_mvp_uniform_{-1};
     std::vector<PendingDraw> pending_draws;
+    // Shadow casters collected WITHOUT camera-frustum culling, so a caster's
+    // shadow stays stable regardless of where the observer looks; bounded instead
+    // by each light's range/cone during the shadow pass.
+    std::vector<PendingDraw> shadow_casters;
     Vec3 camera_pos{};          // extracted from view matrix in build_view
     int  render_mode_{3};       // 0=wire 1=solid 2=textured 3=fullPBR
 
     void init_geo_shader() noexcept;
-    void init_shadow_volume_resources() noexcept;
+    void ensure_shadow_technique() noexcept;
     void delete_mesh_gl(MeshRecord& mr) noexcept;
     void gl_compile_package(PackageRecord& pkg) noexcept;
-    void draw_shadow_volumes(const Mat4& view_proj) noexcept;
 
     template <typename Tag>
     static void ensure_slot(std::vector<Tag>& v, std::uint32_t index) {
@@ -429,6 +770,13 @@ int semantic_components(VertexSemantic s) noexcept {
 
 unsigned int compile_gl_shader(GLenum type, const char* src) noexcept {
     unsigned int sh = glCreateShader(type);
+    if (sh == 0) {
+        // WebGL returns a null shader when the drawing context is lost (or was never
+        // made current). Calling glShaderSource on it throws a raw TypeError instead
+        // of a diagnosable failure, so bail cleanly and let the caller report.
+        fprintf(stderr, "[mgl3d] glCreateShader returned 0 (WebGL context lost?)\n");
+        return 0;
+    }
     glShaderSource(sh, 1, &src, nullptr);
     glCompileShader(sh);
     int ok = GL_FALSE;
@@ -446,6 +794,10 @@ unsigned int compile_gl_shader(GLenum type, const char* src) noexcept {
 unsigned int link_gl_program(unsigned int vert, unsigned int frag, const char* label) noexcept {
     if (vert == 0 || frag == 0) { return 0; }
     unsigned int prog = glCreateProgram();
+    if (prog == 0) {
+        fprintf(stderr, "[mgl3d] glCreateProgram returned 0 (WebGL context lost?)\n");
+        return 0;
+    }
     glAttachShader(prog, vert);
     glAttachShader(prog, frag);
     glLinkProgram(prog);
@@ -630,6 +982,39 @@ MeshRecord::ShadowSource build_shadow_source(const MeshDesc& desc) {
         add_edge(b, c, face);
         add_edge(c, a, face);
     }
+
+    // Precompute extreme vertices for cheap planar-shadow footprints. For a spread
+    // of directions, the vertex furthest along each direction is a convex-hull
+    // vertex; their union approximates the hull vertex set. Denser sampling in the
+    // horizontal plane, since floor drop-shadow outlines are mostly horizontal.
+    if (!out.positions.empty()) {
+        std::vector<Vec3> dirs;
+        constexpr int k_azimuths = 24;
+        const float elevations[] = {-0.6f, 0.0f, 0.6f};
+        for (float ey : elevations) {
+            const float horiz = std::sqrt(std::max(0.0f, 1.0f - ey * ey));
+            for (int a = 0; a < k_azimuths; ++a) {
+                const float ang = (static_cast<float>(a) / k_azimuths) * 2.0f * k_pi;
+                dirs.push_back({std::cos(ang) * horiz, ey, std::sin(ang) * horiz});
+            }
+        }
+        dirs.push_back({0.0f, 1.0f, 0.0f});
+        dirs.push_back({0.0f, -1.0f, 0.0f});
+
+        std::vector<std::uint8_t> on_hull(out.positions.size(), 0u);
+        for (const Vec3& d : dirs) {
+            std::uint32_t best = 0u;
+            float best_dot = -std::numeric_limits<float>::max();
+            for (std::uint32_t i = 0; i < out.positions.size(); ++i) {
+                const float dp = dot(out.positions[i], d);
+                if (dp > best_dot) { best_dot = dp; best = i; }
+            }
+            on_hull[best] = 1u;
+        }
+        for (std::uint32_t i = 0; i < on_hull.size(); ++i) {
+            if (on_hull[i]) { out.hull_indices.push_back(i); }
+        }
+    }
     return out;
 }
 
@@ -662,7 +1047,9 @@ static constexpr const char* k_shadow_volume_frag = R"(#version 300 es
 precision mediump float;
 uniform float u_opacity;
 out vec4 fragColor;
-void main() { fragColor = vec4(0.0, 0.0, 0.0, clamp(u_opacity, 0.0, 1.0)); }
+// Multiplicative shadow: output the factor the lit surface is scaled by, so a
+// fully opaque shadow drives the surface to black just like an unlit area.
+void main() { fragColor = vec4(vec3(1.0 - clamp(u_opacity, 0.0, 1.0)), 1.0); }
 )";
 static constexpr const char* k_shadow_overlay_vert = R"(#version 300 es
 const vec2 k_pos[3] = vec2[3](
@@ -676,7 +1063,39 @@ static constexpr const char* k_shadow_overlay_frag = R"(#version 300 es
 precision mediump float;
 uniform float u_opacity;
 out vec4 fragColor;
-void main() { fragColor = vec4(0.0, 0.0, 0.0, clamp(u_opacity, 0.0, 1.0)); }
+void main() { fragColor = vec4(vec3(1.0 - clamp(u_opacity, 0.0, 1.0)), 1.0); }
+)";
+static constexpr const char* k_shadow_map_vert = R"(#version 300 es
+layout(location=0) in vec3 a_position;
+uniform mat4 u_light_vp;
+uniform mat4 u_model;
+void main() { gl_Position = u_light_vp * u_model * vec4(a_position, 1.0); }
+)";
+static constexpr const char* k_shadow_map_skin_vert = R"(#version 300 es
+layout(location=0) in vec3 a_position;
+layout(location=5) in vec4 a_joints;
+layout(location=6) in vec4 a_weights;
+uniform mat4 u_light_vp;
+uniform mat4 u_model;
+uniform highp sampler2D u_joint_tex;
+mat4 mgl_joint_matrix(int i) {
+    return mat4(texelFetch(u_joint_tex, ivec2(0, i), 0),
+                texelFetch(u_joint_tex, ivec2(1, i), 0),
+                texelFetch(u_joint_tex, ivec2(2, i), 0),
+                texelFetch(u_joint_tex, ivec2(3, i), 0));
+}
+void main() {
+    mat4 skin = a_weights.x * mgl_joint_matrix(int(a_joints.x))
+              + a_weights.y * mgl_joint_matrix(int(a_joints.y))
+              + a_weights.z * mgl_joint_matrix(int(a_joints.z))
+              + a_weights.w * mgl_joint_matrix(int(a_joints.w));
+    vec3 p = (skin * vec4(a_position, 1.0)).xyz;
+    gl_Position = u_light_vp * u_model * vec4(p, 1.0);
+}
+)";
+static constexpr const char* k_shadow_map_frag = R"(#version 300 es
+precision mediump float;
+void main() {}
 )";
 #else
 static constexpr const char* k_geo_vert = R"(#version 330 core
@@ -703,7 +1122,9 @@ void main() { gl_Position = u_vp * vec4(aPosition, 1.0); }
 static constexpr const char* k_shadow_volume_frag = R"(#version 330 core
 uniform float u_opacity;
 out vec4 fragColor;
-void main() { fragColor = vec4(0.0, 0.0, 0.0, clamp(u_opacity, 0.0, 1.0)); }
+// Multiplicative shadow: output the factor the lit surface is scaled by, so a
+// fully opaque shadow drives the surface to black just like an unlit area.
+void main() { fragColor = vec4(vec3(1.0 - clamp(u_opacity, 0.0, 1.0)), 1.0); }
 )";
 static constexpr const char* k_shadow_overlay_vert = R"(#version 330 core
 const vec2 k_pos[3] = vec2[3](
@@ -716,7 +1137,38 @@ void main() { gl_Position = vec4(k_pos[gl_VertexID], 0.0, 1.0); }
 static constexpr const char* k_shadow_overlay_frag = R"(#version 330 core
 uniform float u_opacity;
 out vec4 fragColor;
-void main() { fragColor = vec4(0.0, 0.0, 0.0, clamp(u_opacity, 0.0, 1.0)); }
+void main() { fragColor = vec4(vec3(1.0 - clamp(u_opacity, 0.0, 1.0)), 1.0); }
+)";
+static constexpr const char* k_shadow_map_vert = R"(#version 330 core
+layout(location=0) in vec3 a_position;
+uniform mat4 u_light_vp;
+uniform mat4 u_model;
+void main() { gl_Position = u_light_vp * u_model * vec4(a_position, 1.0); }
+)";
+static constexpr const char* k_shadow_map_skin_vert = R"(#version 330 core
+layout(location=0) in vec3 a_position;
+layout(location=5) in vec4 a_joints;
+layout(location=6) in vec4 a_weights;
+uniform mat4 u_light_vp;
+uniform mat4 u_model;
+uniform highp sampler2D u_joint_tex;
+mat4 mgl_joint_matrix(int i) {
+    return mat4(texelFetch(u_joint_tex, ivec2(0, i), 0),
+                texelFetch(u_joint_tex, ivec2(1, i), 0),
+                texelFetch(u_joint_tex, ivec2(2, i), 0),
+                texelFetch(u_joint_tex, ivec2(3, i), 0));
+}
+void main() {
+    mat4 skin = a_weights.x * mgl_joint_matrix(int(a_joints.x))
+              + a_weights.y * mgl_joint_matrix(int(a_joints.y))
+              + a_weights.z * mgl_joint_matrix(int(a_joints.z))
+              + a_weights.w * mgl_joint_matrix(int(a_joints.w));
+    vec3 p = (skin * vec4(a_position, 1.0)).xyz;
+    gl_Position = u_light_vp * u_model * vec4(p, 1.0);
+}
+)";
+static constexpr const char* k_shadow_map_frag = R"(#version 330 core
+void main() {}
 )";
 #endif
 
@@ -729,6 +1181,12 @@ void RenderSystem::Impl::init_geo_shader() noexcept {
         return;
     }
     unsigned int prog = glCreateProgram();
+    if (prog == 0) {
+        glDeleteShader(vert);
+        glDeleteShader(frag);
+        fprintf(stderr, "[mgl3d] glCreateProgram returned 0 (WebGL context lost?)\n");
+        return;
+    }
     glAttachShader(prog, vert);
     glAttachShader(prog, frag);
     glLinkProgram(prog);
@@ -747,7 +1205,206 @@ void RenderSystem::Impl::init_geo_shader() noexcept {
     geo_mvp_uniform_ = glGetUniformLocation(prog, "uMVP");
 }
 
-void RenderSystem::Impl::init_shadow_volume_resources() noexcept {
+bool ShadowMapPass::ensure_programs() noexcept {
+    if (prog_static_ == 0) {
+        const unsigned int v = compile_gl_shader(GL_VERTEX_SHADER, k_shadow_map_vert);
+        const unsigned int f = compile_gl_shader(GL_FRAGMENT_SHADER, k_shadow_map_frag);
+        prog_static_ = link_gl_program(v, f, "shadow-depth");
+        if (v) { glDeleteShader(v); }
+        if (f) { glDeleteShader(f); }
+        if (prog_static_ != 0) {
+            u_static_vp_    = glGetUniformLocation(prog_static_, "u_light_vp");
+            u_static_model_ = glGetUniformLocation(prog_static_, "u_model");
+        }
+    }
+    if (prog_skinned_ == 0) {
+        const unsigned int v = compile_gl_shader(GL_VERTEX_SHADER, k_shadow_map_skin_vert);
+        const unsigned int f = compile_gl_shader(GL_FRAGMENT_SHADER, k_shadow_map_frag);
+        prog_skinned_ = link_gl_program(v, f, "shadow-depth-skin");
+        if (v) { glDeleteShader(v); }
+        if (f) { glDeleteShader(f); }
+        if (prog_skinned_ != 0) {
+            u_skin_vp_     = glGetUniformLocation(prog_skinned_, "u_light_vp");
+            u_skin_model_  = glGetUniformLocation(prog_skinned_, "u_model");
+            u_skin_joints_ = glGetUniformLocation(prog_skinned_, "u_joint_tex");
+        }
+    }
+    return prog_static_ != 0 && prog_skinned_ != 0;
+}
+
+bool ShadowMapPass::caster_world_center(const PendingDraw& pd, const MeshLookup& lookup,
+                                        Vec3& out_center) {
+    const MeshRecord* mr = lookup(pd.mesh);
+    if (mr == nullptr || mr->shadow_source.positions.empty()) { return false; }
+    const auto& src = mr->shadow_source;
+    const auto& jp = draw_joint_palette(pd);
+    const bool skinned = !jp.empty() && src.has_skin
+        && src.joints.size() == src.positions.size()
+        && src.weights.size() == src.positions.size();
+    const bool have_hull = !src.hull_indices.empty();
+    const std::size_t count = have_hull ? src.hull_indices.size() : src.positions.size();
+    if (count == 0u) { return false; }
+    Vec3 sum{};
+    for (std::size_t k = 0; k < count; ++k) {
+        const std::uint32_t vi = have_hull ? src.hull_indices[k] : static_cast<std::uint32_t>(k);
+        const Vec3 local = skinned
+            ? skin_shadow_position(src.positions[vi], src.joints[vi], src.weights[vi], jp)
+            : src.positions[vi];
+        sum += transform_point(pd.transform, local);
+    }
+    out_center = sum / static_cast<float>(count);
+    return true;
+}
+
+void ShadowMapPass::draw_caster_depth(const Mat4& view_proj,
+                                      const std::vector<PendingDraw>& casters,
+                                      const MeshLookup& lookup) noexcept {
+    const float* vp = reinterpret_cast<const float*>(&view_proj);
+    for (const PendingDraw& pd : casters) {
+        const MeshRecord* mr = lookup(pd.mesh);
+        if (mr == nullptr || mr->vao == 0) { continue; }
+        const auto& jp = draw_joint_palette(pd);
+        const bool skinned = !jp.empty();
+
+        if (skinned) {
+            glUseProgram(prog_skinned_);
+            glUniformMatrix4fv(u_skin_vp_, 1, GL_FALSE, vp);
+            glUniformMatrix4fv(u_skin_model_, 1, GL_FALSE,
+                reinterpret_cast<const float*>(&pd.transform));
+            upload_joint_palette_texture(joint_tex_, u_skin_joints_, jp);
+        } else {
+            glUseProgram(prog_static_);
+            glUniformMatrix4fv(u_static_vp_, 1, GL_FALSE, vp);
+            glUniformMatrix4fv(u_static_model_, 1, GL_FALSE,
+                reinterpret_cast<const float*>(&pd.transform));
+        }
+
+        glBindVertexArray(mr->vao);
+        const std::uint32_t count = mr->info.index_count > 0
+            ? mr->info.index_count : mr->info.vertex_count;
+        if (mr->info.index_type == MeshIndexType::U16) {
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_SHORT, nullptr);
+        } else if (mr->info.index_type == MeshIndexType::U32) {
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(count), GL_UNSIGNED_INT, nullptr);
+        } else {
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(count));
+        }
+    }
+}
+
+ShadowMapPass::Binding ShadowMapPass::render(
+        int dim, int max_maps, float default_far,
+        const DirectionalLight& dir, const std::vector<SpotLight>& spots,
+        const std::vector<PendingDraw>& casters, const MeshLookup& lookup) {
+    Binding out;
+    out.spot_layer.fill(-1);
+    for (Mat4& m : out.view_proj) { m = Mat4::identity(); }
+
+    if (!ensure_programs()) { return out; }
+    const int layers = std::clamp(max_maps, 1, kMaxShadowMaps);
+    if (!atlas_.ensure(dim, layers)) { return out; }
+
+    // Locate every caster in world space (skinning handled) and derive the focus
+    // sphere the maps must cover.
+    std::vector<Vec3> centers;
+    centers.reserve(casters.size());
+    Vec3 centroid{};
+    for (const PendingDraw& pd : casters) {
+        Vec3 c{};
+        if (!caster_world_center(pd, lookup, c)) { continue; }
+        centers.push_back(c);
+        centroid += c;
+    }
+    if (centers.empty()) { return out; }
+    centroid = centroid / static_cast<float>(centers.size());
+    float radius = 1.0f;
+    for (const Vec3& c : centers) { radius = std::max(radius, (c - centroid).length() + 1.0f); }
+    const ShadowFocus focus{centroid, radius};
+
+    // Choose the spotlights to shadow: rank by how near their closest caster is,
+    // so torches that actually light a caster win the limited map slots. This is
+    // what lets crates by different torches all cast - not just the hero's light.
+    struct Candidate { int spot_index; float nearest_sq; };
+    std::vector<Candidate> cands;
+    for (std::size_t i = 0; i < spots.size() && i < kMaxSpotLights; ++i) {
+        const SpotLight& s = spots[i];
+        if (s.intensity <= 0.0f) { continue; }
+        if (s.outer_cone >= k_pi - 0.01f) { continue; }     // omni point: no single frustum
+        if (s.direction.length_squared() <= 1e-8f) { continue; }
+        float nearest = std::numeric_limits<float>::max();
+        for (const Vec3& c : centers) {
+            nearest = std::min(nearest, (s.position - c).length_squared());
+        }
+        // Skip spots with no caster in reach so a scarce layer is not wasted.
+        if (s.range > 0.0f && nearest > (s.range + radius) * (s.range + radius)) { continue; }
+        cands.push_back({static_cast<int>(i), nearest});
+    }
+    std::sort(cands.begin(), cands.end(),
+        [](const Candidate& a, const Candidate& b) { return a.nearest_sq < b.nearest_sq; });
+
+    // Build a projector (Factory) per chosen light, up to the layer budget.
+    std::vector<std::unique_ptr<IShadowProjector>> projectors;
+    for (const Candidate& cand : cands) {
+        if (static_cast<int>(projectors.size()) >= layers) { break; }
+        projectors.push_back(ShadowProjectorFactory::for_spot(
+            cand.spot_index, spots[static_cast<std::size_t>(cand.spot_index)], default_far));
+    }
+    // A leftover layer goes to the directional light (shadows the whole scene).
+    if (static_cast<int>(projectors.size()) < layers
+            && dir.intensity > 0.0f && dir.direction.length_squared() > 1e-8f) {
+        projectors.push_back(ShadowProjectorFactory::for_directional(dir));
+    }
+    if (projectors.empty()) { return out; }
+
+    // Render each projector's depth map into its atlas layer.
+    GLint prev_fbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    GLint prev_vp[4];
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+
+    glDisable(GL_STENCIL_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_CULL_FACE);            // caster meshes are not guaranteed closed
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(2.0f, 4.0f);        // push depth back to fight shadow acne
+    glViewport(0, 0, atlas_.dim(), atlas_.dim());
+
+    for (int layer = 0; layer < static_cast<int>(projectors.size()); ++layer) {
+        const IShadowProjector& proj = *projectors[static_cast<std::size_t>(layer)];
+        const Mat4 vp = proj.view_proj(focus);
+        atlas_.bind_layer(layer);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        draw_caster_depth(vp, casters, lookup);
+
+        out.view_proj[static_cast<std::size_t>(layer)] = vp;
+        const int si = proj.spot_index();
+        if (si >= 0 && si < static_cast<int>(kMaxSpotLights)) {
+            out.spot_layer[static_cast<std::size_t>(si)] = layer;
+        } else if (si < 0) {
+            out.dir_layer = layer;
+        }
+    }
+
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(0.0f, 0.0f);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+
+    out.count = static_cast<int>(projectors.size());
+    out.atlas_texture = atlas_.texture();
+    return out;
+}
+
+
+// ============================================================
+// Shadow technique out-of-line definitions
+// ============================================================
+
+void OverlayShadowTechnique::init_resources() noexcept {
     if (shadow_volume_program == 0) {
         const unsigned int vert = compile_gl_shader(GL_VERTEX_SHADER, k_shadow_volume_vert);
         const unsigned int frag = compile_gl_shader(GL_FRAGMENT_SHADER, k_shadow_volume_frag);
@@ -787,17 +1444,43 @@ void RenderSystem::Impl::init_shadow_volume_resources() noexcept {
     }
 }
 
-void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
-    const ShadowVolumeSettings& settings = shadow_volume_settings;
-    counters.shadow_stencil_bits = 0;
-    counters.shadow_lights = 0;
-    counters.shadow_casters = 0;
-    counters.shadow_batches = 0;
-    counters.shadow_volume_vertices = 0;
-    counters.shadow_planar_vertices = 0;
-    counters.shadow_volume_overflows = 0;
-    if (!settings.enabled || settings.opacity <= 0.0f || pending_draws.empty()) { return; }
-    if (render_mode_ == 0) { return; }
+void OverlayShadowTechnique::release() noexcept {
+    if (shadow_volume_vao != 0)  { glDeleteVertexArrays(1, &shadow_volume_vao);  shadow_volume_vao = 0; }
+    if (shadow_volume_vbo != 0)  { glDeleteBuffers(1, &shadow_volume_vbo);       shadow_volume_vbo = 0; }
+    if (shadow_overlay_vao != 0) { glDeleteVertexArrays(1, &shadow_overlay_vao); shadow_overlay_vao = 0; }
+    if (shadow_volume_program != 0) {
+        glDeleteProgram(shadow_volume_program);
+        shadow_volume_program = 0;
+        shadow_volume_vp_uniform = -1;
+        shadow_volume_opacity_uniform = -1;
+    }
+    if (shadow_overlay_program != 0) {
+        glDeleteProgram(shadow_overlay_program);
+        shadow_overlay_program = 0;
+        shadow_overlay_opacity_uniform = -1;
+    }
+    shadow_stencil_checked = false;
+    shadow_stencil_supported = false;
+    shadow_volume_vertices.clear();
+    shadow_planar_vertices.clear();
+    shadow_world_positions.clear();
+    shadow_hull_positions.clear();
+    shadow_projected_points.clear();
+    shadow_projected_hull.clear();
+    shadow_face_facing.clear();
+}
+
+void OverlayShadowTechnique::render(const ShadowContext& ctx) {
+    const ShadowVolumeSettings& settings = ctx.settings;
+    ctx.counters.shadow_stencil_bits = 0;
+    ctx.counters.shadow_lights = 0;
+    ctx.counters.shadow_casters = 0;
+    ctx.counters.shadow_batches = 0;
+    ctx.counters.shadow_volume_vertices = 0;
+    ctx.counters.shadow_planar_vertices = 0;
+    ctx.counters.shadow_volume_overflows = 0;
+    if (!settings.enabled || settings.opacity <= 0.0f || ctx.casters.empty()) { return; }
+    if (ctx.render_mode == 0) { return; }
 
     GLint bits = 0;
     if (!shadow_stencil_checked) {
@@ -807,10 +1490,10 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
     } else if (shadow_stencil_supported) {
         glGetIntegerv(GL_STENCIL_BITS, &bits);
     }
-    counters.shadow_stencil_bits = static_cast<std::uint32_t>(std::max(bits, 0));
+    ctx.counters.shadow_stencil_bits = static_cast<std::uint32_t>(std::max(bits, 0));
     const bool stencil_available = shadow_stencil_supported;
 
-    init_shadow_volume_resources();
+    init_resources();
     if (shadow_volume_program == 0 || shadow_volume_vao == 0 || shadow_volume_vbo == 0
             || (stencil_available && (shadow_overlay_program == 0 || shadow_overlay_vao == 0))) {
         return;
@@ -827,25 +1510,16 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
         float opacity{0.42f};
     };
 
+    // Build the candidate light set. Every caster is later assigned to the single
+    // light nearest to IT (not to the camera, and not one global light for the
+    // whole scene) - so each shadow's direction depends only on the caster and
+    // its closest light, and never on the observer. The directional light is a
+    // fallback used only for casters no spotlight reaches.
     std::vector<ShadowLight> shadow_lights;
-    shadow_lights.reserve(1u + static_cast<std::size_t>(
-        std::min<std::uint32_t>(settings.max_shadowed_spot_lights, kMaxSpotLights)));
+    int directional_index = -1;
 
-    if (directional_light.intensity > 0.0f && directional_light.direction.length_squared() > 1e-8f) {
-        ShadowLight light;
-        light.directional = true;
-        light.direction = normalize(directional_light.direction);
-        light.extrusion_distance = settings.extrusion_distance;
-        light.opacity = settings.opacity;
-        shadow_lights.push_back(light);
-    }
-
-    if (render_mode_ == 3 && settings.max_shadowed_spot_lights > 0u) {
-        std::uint32_t added = 0u;
-        const std::uint32_t limit = std::min<std::uint32_t>(
-            settings.max_shadowed_spot_lights, kMaxSpotLights);
-        for (const SpotLight& spot : spot_lights) {
-            if (added >= limit) { break; }
+    if (ctx.render_mode == 3 && settings.max_shadowed_spot_lights > 0u) {
+        for (const SpotLight& spot : ctx.spots) {
             if (spot.intensity <= 0.0f) { continue; }
 
             const bool point_light = spot.outer_cone >= k_pi - 0.01f;
@@ -863,12 +1537,21 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
                 : settings.extrusion_distance;
             light.opacity = settings.opacity;
             shadow_lights.push_back(light);
-            ++added;
         }
     }
 
+    if (ctx.directional.intensity > 0.0f
+            && ctx.directional.direction.length_squared() > 1e-8f) {
+        ShadowLight light;
+        light.directional = true;
+        light.direction = normalize(ctx.directional.direction);
+        light.extrusion_distance = settings.extrusion_distance;
+        light.opacity = settings.opacity;
+        directional_index = static_cast<int>(shadow_lights.size());
+        shadow_lights.push_back(light);
+    }
+
     if (shadow_lights.empty()) { return; }
-    counters.shadow_lights = static_cast<std::uint32_t>(shadow_lights.size());
 
     const std::uint32_t max_vertices = settings.max_volume_vertices;
 
@@ -896,6 +1579,29 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
         }
         return true;
     };
+
+    // Assign every caster to the single light nearest to it. Spotlights are ranked
+    // by distance from the caster's centre; a caster no spotlight reaches falls
+    // back to the directional light. This makes each shadow depend only on its
+    // caster and closest light - fully independent of the camera.
+    std::vector<int> caster_light(ctx.casters.size(), -1);
+    for (std::size_t ci = 0; ci < ctx.casters.size(); ++ci) {
+        const Aabb& bounds = ctx.casters[ci].world_bounds;
+        const Vec3 center = bounds.is_valid() ? bounds.center() : Vec3{};
+        int best = -1;
+        float best_dist_sq = std::numeric_limits<float>::max();
+        for (std::size_t li = 0; li < shadow_lights.size(); ++li) {
+            const ShadowLight& light = shadow_lights[li];
+            if (light.directional) { continue; }
+            if (!punctual_light_affects_bounds(light, bounds)) { continue; }
+            const float dist_sq = (light.position - center).length_squared();
+            if (dist_sq < best_dist_sq) {
+                best_dist_sq = dist_sq;
+                best = static_cast<int>(li);
+            }
+        }
+        caster_light[ci] = (best >= 0) ? best : directional_index;
+    }
 
     const auto append_hull_triangle = [&](Vec3 a, Vec3 b, Vec3 c) {
         if (shadow_planar_vertices.size() + 3u > max_vertices) { return; }
@@ -1004,7 +1710,7 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
             glUseProgram(shadow_volume_program);
             if (shadow_volume_vp_uniform >= 0) {
                 glUniformMatrix4fv(shadow_volume_vp_uniform, 1, GL_FALSE,
-                    reinterpret_cast<const float*>(&view_proj));
+                    reinterpret_cast<const float*>(&ctx.view_proj));
             }
             glBindVertexArray(shadow_volume_vao);
             glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(shadow_volume_vertices.size()));
@@ -1045,7 +1751,9 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        // Multiplicative darkening so shadowed pixels reach the same deep tone as
+        // ambient-only (unlit) surfaces rather than a washed-out gray overlay.
+        glBlendFunc(GL_ZERO, GL_SRC_COLOR);
 
         glUseProgram(shadow_overlay_program);
         if (shadow_overlay_opacity_uniform >= 0) {
@@ -1064,7 +1772,7 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
         glDepthMask(GL_TRUE);
     };
 
-    const auto draw_planar_batch = [&](float opacity) {
+    const auto draw_planar_batch = [&](float opacity, float opacity_scale) {
         if (shadow_planar_vertices.empty()) { return; }
 
         glBindBuffer(GL_ARRAY_BUFFER, shadow_volume_vbo);
@@ -1080,15 +1788,17 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
         glDepthMask(GL_FALSE);
         glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        // Multiplicative darkening so shadowed pixels reach the same deep tone as
+        // ambient-only (unlit) surfaces rather than a washed-out gray overlay.
+        glBlendFunc(GL_ZERO, GL_SRC_COLOR);
 
         glUseProgram(shadow_volume_program);
         if (shadow_volume_vp_uniform >= 0) {
             glUniformMatrix4fv(shadow_volume_vp_uniform, 1, GL_FALSE,
-                reinterpret_cast<const float*>(&view_proj));
+                reinterpret_cast<const float*>(&ctx.view_proj));
         }
         if (shadow_volume_opacity_uniform >= 0) {
-            glUniform1f(shadow_volume_opacity_uniform, std::min(opacity * 0.62f, 0.55f));
+            glUniform1f(shadow_volume_opacity_uniform, std::min(opacity * opacity_scale, 0.85f));
         }
         glBindVertexArray(shadow_volume_vao);
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(shadow_planar_vertices.size()));
@@ -1101,10 +1811,15 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
         glDepthFunc(GL_LEQUAL);
     };
 
-    for (const ShadowLight& light : shadow_lights) {
+    const bool planar_only = planar_only_;
+
+    for (std::size_t li = 0; li < shadow_lights.size(); ++li) {
+        const ShadowLight& light = shadow_lights[li];
         shadow_volume_vertices.clear();
         shadow_planar_vertices.clear();
-        shadow_volume_vertices.reserve(std::min<std::uint32_t>(max_vertices, 65536u));
+        if (!planar_only) {
+            shadow_volume_vertices.reserve(std::min<std::uint32_t>(max_vertices, 65536u));
+        }
         shadow_planar_vertices.reserve(256u);
         bool overflow = false;
         std::uint32_t caster_count = 0;
@@ -1136,11 +1851,10 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
             add_tri(a, be, ae);
         };
 
-        for (const PendingDraw& pd : pending_draws) {
-            if (pd.queue == RenderQueueId::Transparent) { continue; }
-            if (!pd.casts_shadow) { continue; }
-            if (!punctual_light_affects_bounds(light, pd.world_bounds)) { continue; }
-            const MeshRecord* mesh_record = mesh(pd.mesh);
+        for (std::size_t ci = 0; ci < ctx.casters.size(); ++ci) {
+            if (caster_light[ci] != static_cast<int>(li)) { continue; }
+            const PendingDraw& pd = ctx.casters[ci];
+            const MeshRecord* mesh_record = ctx.mesh_lookup(pd.mesh);
             if (mesh_record == nullptr || mesh_record->shadow_source.positions.empty()
                     || mesh_record->shadow_source.faces.empty()) {
                 continue;
@@ -1148,20 +1862,41 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
             ++caster_count;
 
             const auto& src = mesh_record->shadow_source;
-            const bool skinned = !pd.joint_palette.empty();
+            const auto& joint_palette = draw_joint_palette(pd);
+            const bool skinned = !joint_palette.empty();
             if (skinned && (!src.has_skin || src.joints.size() != src.positions.size()
                     || src.weights.size() != src.positions.size())) {
+                continue;
+            }
+
+            // Planar mode only needs the caster's footprint, so transform just the
+            // precomputed extreme (hull) vertices - a handful instead of the whole
+            // mesh - and skip all silhouette/volume work entirely.
+            if (planar_only && !src.hull_indices.empty()) {
+                shadow_hull_positions.resize(src.hull_indices.size());
+                for (std::size_t i = 0; i < src.hull_indices.size(); ++i) {
+                    const std::uint32_t vi = src.hull_indices[i];
+                    const Vec3 local_pos = skinned
+                        ? skin_shadow_position(src.positions[vi], src.joints[vi], src.weights[vi], joint_palette)
+                        : src.positions[vi];
+                    shadow_hull_positions[i] = transform_point(pd.transform, local_pos);
+                }
+                append_planar_shadow(light, shadow_hull_positions);
                 continue;
             }
 
             shadow_world_positions.resize(src.positions.size());
             for (std::size_t i = 0; i < src.positions.size(); ++i) {
                 const Vec3 local_pos = skinned
-                    ? skin_shadow_position(src.positions[i], src.joints[i], src.weights[i], pd.joint_palette)
+                    ? skin_shadow_position(src.positions[i], src.joints[i], src.weights[i], joint_palette)
                     : src.positions[i];
                 shadow_world_positions[i] = transform_point(pd.transform, local_pos);
             }
             append_planar_shadow(light, shadow_world_positions);
+
+            // Planar projection needs only the flattened hull above; skip the
+            // expensive silhouette extraction and volume extrusion entirely.
+            if (planar_only) { continue; }
 
             shadow_face_facing.assign(src.faces.size(), 0u);
             for (std::size_t i = 0; i < src.faces.size(); ++i) {
@@ -1221,18 +1956,78 @@ void RenderSystem::Impl::draw_shadow_volumes(const Mat4& view_proj) noexcept {
             if (overflow) { break; }
         }
 
-        counters.shadow_casters += caster_count;
-        counters.shadow_volume_vertices += static_cast<std::uint32_t>(
+        ctx.counters.shadow_casters += caster_count;
+        ctx.counters.shadow_volume_vertices += static_cast<std::uint32_t>(
             std::min<std::size_t>(shadow_volume_vertices.size(),
                                   std::numeric_limits<std::uint32_t>::max()));
-        counters.shadow_planar_vertices += static_cast<std::uint32_t>(
+        ctx.counters.shadow_planar_vertices += static_cast<std::uint32_t>(
             std::min<std::size_t>(shadow_planar_vertices.size(),
                                   std::numeric_limits<std::uint32_t>::max()));
-        if (overflow) { ++counters.shadow_volume_overflows; }
-        if (!shadow_volume_vertices.empty()) { ++counters.shadow_batches; }
-        draw_shadow_batch(light.opacity);
-        draw_planar_batch(light.opacity);
+        if (overflow) { ++ctx.counters.shadow_volume_overflows; }
+        if (caster_count > 0u) { ++ctx.counters.shadow_lights; }
+        if (!shadow_volume_vertices.empty()
+                || (planar_only && !shadow_planar_vertices.empty())) {
+            ++ctx.counters.shadow_batches;
+        }
+        if (planar_only) {
+            // Planar shadows are the only contribution, so draw them at full
+            // opacity rather than the reduced blend used to layer under volumes.
+            draw_planar_batch(light.opacity, 1.0f);
+        } else {
+            draw_shadow_batch(light.opacity);
+            draw_planar_batch(light.opacity, 0.62f);
+        }
     }
+}
+
+
+void ShadowMapTechnique::prepare(const ShadowContext& ctx) {
+    binding_ = ShadowMapPass::Binding{};
+    const ShadowVolumeSettings& s = ctx.settings;
+    if (ctx.render_mode != 3 || !s.enabled
+            || s.method != ShadowMethod::ShadowMap || ctx.casters.empty()) {
+        return;
+    }
+
+    const int dim = ctx.quality.shadow_map_size > 0 ? ctx.quality.shadow_map_size : 1024;
+    const int max_maps = std::clamp(static_cast<int>(s.max_shadowed_spot_lights), 1, kMaxShadowMaps);
+    const float default_far = std::max(s.extrusion_distance, 20.0f);
+
+    binding_ = pass_.render(dim, max_maps, default_far,
+        ctx.directional, ctx.spots, ctx.casters, ctx.mesh_lookup);
+
+    ctx.counters.shadow_lights = static_cast<std::uint32_t>(binding_.count);
+    ctx.counters.shadow_casters = static_cast<std::uint32_t>(ctx.casters.size());
+    ctx.counters.shadow_batches = static_cast<std::uint32_t>(binding_.count);
+}
+
+void ShadowMapTechnique::bind(GLuint program) const {
+    if (!binding_.active()) { return; }
+    constexpr int sm_unit = 7;   // high unit avoids clashing with material slots
+    glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + sm_unit));
+    glBindTexture(GL_TEXTURE_2D_ARRAY, binding_.atlas_texture);
+    int sl = glGetUniformLocation(program, "u_shadow_atlas");
+    if (sl >= 0) { glUniform1i(sl, sm_unit); }
+    sl = glGetUniformLocation(program, "u_shadow_vp");
+    if (sl >= 0) {
+        glUniformMatrix4fv(sl, kMaxShadowMaps, GL_FALSE,
+            reinterpret_cast<const float*>(binding_.view_proj.data()));
+    }
+    sl = glGetUniformLocation(program, "u_dir_shadow_layer");
+    if (sl >= 0) { glUniform1i(sl, binding_.dir_layer); }
+    sl = glGetUniformLocation(program, "u_spot_shadow_layer");
+    if (sl >= 0) {
+        glUniform1iv(sl, static_cast<GLsizei>(kMaxSpotLights), binding_.spot_layer.data());
+    }
+    glActiveTexture(GL_TEXTURE0);
+}
+
+void RenderSystem::Impl::ensure_shadow_technique() noexcept {
+    const ShadowMethod method = shadow_volume_settings.method;
+    if (shadow_technique_ && shadow_technique_method_ == method) { return; }
+    if (shadow_technique_) { shadow_technique_->release(); }
+    shadow_technique_ = ShadowTechniqueFactory::create(method);
+    shadow_technique_method_ = method;
 }
 
 void RenderSystem::Impl::delete_mesh_gl(MeshRecord& mr) noexcept {
@@ -1261,9 +2056,16 @@ void RenderSystem::Impl::gl_compile_package(PackageRecord& pkg) noexcept {
             if (opt_val != "0") { defines.emplace_back(dim.name, opt_val); }
             radix *= n;
         }
-        // Preprocess
-        auto vr = preprocessor.process(vert_name, ShaderStage::Vertex,   defines, false);
-        auto fr = preprocessor.process(frag_name, ShaderStage::Fragment, defines, false);
+        // Preprocess. On web the GL context is WebGL2/GLES3, so shaders must be
+        // emitted as "#version 300 es" (with the ES precision prologue), not
+        // desktop "#version 330 core".
+#if defined(MGL3D_PLATFORM_WEB)
+        constexpr bool k_web_shaders = true;
+#else
+        constexpr bool k_web_shaders = false;
+#endif
+        auto vr = preprocessor.process(vert_name, ShaderStage::Vertex,   defines, k_web_shaders);
+        auto fr = preprocessor.process(frag_name, ShaderStage::Fragment, defines, k_web_shaders);
         if (!vr.ok || !fr.ok) { continue; }
         // Compile stages
         unsigned int vert = compile_gl_shader(GL_VERTEX_SHADER,   vr.source.c_str());
@@ -1275,6 +2077,12 @@ void RenderSystem::Impl::gl_compile_package(PackageRecord& pkg) noexcept {
         }
         // Link
         unsigned int prog = glCreateProgram();
+        if (prog == 0) {
+            glDeleteShader(vert);
+            glDeleteShader(frag);
+            fprintf(stderr, "[mgl3d] glCreateProgram returned 0 (WebGL context lost?)\n");
+            continue;
+        }
         glAttachShader(prog, vert);
         glAttachShader(prog, frag);
         glLinkProgram(prog);
@@ -2029,15 +2837,13 @@ std::vector<std::uint32_t> RenderSystem::build_view(
     std::vector<Item> items;
     items.reserve(submissions.size());
 
+    impl_->shadow_casters.clear();
+
     for (std::uint32_t i = 0; i < submissions.size(); ++i) {
         RenderSubmission& s = submissions[i];
         ++impl_->counters.submitted;
 
         if (!s.visible || (s.layer_mask & view.layer_mask) == 0) {
-            ++impl_->counters.culled;
-            continue;
-        }
-        if (s.world_bounds.is_valid() && !frustum_intersects_aabb(frustum, s.world_bounds)) {
             ++impl_->counters.culled;
             continue;
         }
@@ -2049,6 +2855,32 @@ std::vector<std::uint32_t> RenderSystem::build_view(
         if (inst != nullptr) {
             queue = inst->queue;
             program = inst->package.index;
+        }
+
+        // Collect shadow casters BEFORE frustum culling: a shadow depends on the
+        // caster and its light, never on whether the camera happens to see the
+        // caster. Range/cone culling in the shadow pass keeps this bounded.
+        if (impl_->gl_ready_ && s.casts_shadow && queue != RenderQueueId::Transparent) {
+            const MeshHandle mh{s.mesh.index,
+                impl_->mesh_pool.current_generation(s.mesh.index)};
+            const MeshRecord* mr = impl_->mesh(mh);
+            if (mr != nullptr && !mr->shadow_source.positions.empty()
+                    && !mr->shadow_source.faces.empty()) {
+                PendingDraw pd;
+                pd.transform         = s.transform;
+                pd.joint_palette_ref = s.joint_palette_ref;
+                if (!pd.joint_palette_ref) { pd.joint_palette = s.joint_palette; }
+                pd.mesh              = mh;
+                pd.queue             = queue;
+                pd.world_bounds      = s.world_bounds;
+                pd.casts_shadow      = true;
+                impl_->shadow_casters.push_back(std::move(pd));
+            }
+        }
+
+        if (s.world_bounds.is_valid() && !frustum_intersects_aabb(frustum, s.world_bounds)) {
+            ++impl_->counters.culled;
+            continue;
         }
 
         // View-space depth (camera looks down -Z); larger = farther.
@@ -2160,7 +2992,10 @@ std::vector<std::uint32_t> RenderSystem::build_view(
             pd.index_type        = mr->info.index_type;
             pd.transform         = submissions[it.index].transform;
             pd.material_instance = submissions[it.index].material;
-            pd.joint_palette     = submissions[it.index].joint_palette;
+            pd.joint_palette_ref = submissions[it.index].joint_palette_ref;
+            if (!pd.joint_palette_ref) {
+                pd.joint_palette = submissions[it.index].joint_palette;
+            }
             pd.mesh              = MeshHandle{it.mesh, impl_->mesh_pool.current_generation(it.mesh)};
             pd.queue             = it.queue;
             pd.world_bounds      = submissions[it.index].world_bounds;
@@ -2263,6 +3098,11 @@ float RenderSystem::active_camera_fov() const noexcept { return impl_->active_ca
 
 Status RenderSystem::register_built_in_shaders() {
     using namespace detail;
+
+    // Engine constants the GLSL must agree with, defined once in C++ and injected
+    // into every shader so there is a single authoritative value.
+    impl_->preprocessor.set_global_define("MGL3D_MAX_SHADOWS", std::to_string(kMaxShadowMaps));
+    impl_->preprocessor.set_global_define("MGL3D_MAX_SPOTS", std::to_string(kMaxSpotLights));
 
     // Register shared include sources.
     impl_->preprocessor.set_source("colorspace.glsl", k_colorspace_glsl);
@@ -2607,6 +3447,24 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
     if (impl_->pending_draws.empty() && impl_->particle_batches_buf.empty()
             && impl_->n_debug_lines == 0) { return; }
 
+    // Select the active shadow strategy and give it the frame's inputs. Its
+    // prepare() runs before the main geometry (a forward technique renders its
+    // depth maps here, restoring GL state); render() runs after (overlay
+    // techniques draw there). One polymorphic path serves all three methods.
+    impl_->ensure_shadow_technique();
+    const ShadowContext shadow_ctx{
+        impl_->shadow_volume_settings,
+        impl_->active,
+        impl_->render_mode_,
+        view_proj,
+        impl_->directional_light,
+        impl_->spot_lights,
+        impl_->shadow_casters,
+        [this](const MeshHandle& h) { return impl_->mesh(h); },
+        impl_->counters,
+    };
+    impl_->shadow_technique_->prepare(shadow_ctx);
+
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glStencilMask(0xFF);
@@ -2615,7 +3473,10 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
     glDepthFunc(GL_LEQUAL);
 
     const int render_mode = impl_->render_mode_;
+#if !defined(MGL3D_PLATFORM_WEB)
+    // glPolygonMode has no GLES3/WebGL2 equivalent; wireframe is desktop-only.
     if (render_mode == 0) { glPolygonMode(GL_FRONT_AND_BACK, GL_LINE); }
+#endif
 
     unsigned int active_prog = 0;
     const auto bind_prog = [&](unsigned int prog) {
@@ -2624,6 +3485,7 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
 
     for (const PendingDraw& pd : impl_->pending_draws) {
         const Mat4 mvp = view_proj * pd.transform;
+        const auto& joint_palette = draw_joint_palette(pd);
         unsigned int program = 0;
 
         const InstanceRecord* inst = nullptr;
@@ -2644,7 +3506,11 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
             for (const auto& dim : pkg->decl.variant_dimensions) {
                 int opt_idx = 0;
                 if (dim.name == "WITH_SKIN") {
-                    opt_idx = pd.joint_palette.empty() ? 0 : 1;
+                    opt_idx = joint_palette.empty() ? 0 : 1;
+                } else if (dim.name == "WITH_SHADOW") {
+                    // Shadow-mapped variant only when a depth map was produced.
+                    opt_idx = (render_mode == 3
+                        && impl_->shadow_technique_->forward_active()) ? 1 : 0;
                 } else if (render_mode >= 2) {
                     const std::string slot = dim_to_slot_name(dim.name);
                     if (!slot.empty()) {
@@ -2738,14 +3604,9 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
                 loc = glGetUniformLocation(program, "u_occlusion_strength");
                 if (loc >= 0) { glUniform1f(loc, 0.0f); }
                 // No textures; upload joint matrices so skin variant deforms correctly.
-                if (!pd.joint_palette.empty()) {
-                    const int jloc = glGetUniformLocation(program, "u_joint_matrices");
-                    if (jloc >= 0) {
-                        glUniformMatrix4fv(jloc,
-                            static_cast<GLsizei>(pd.joint_palette.size()),
-                            GL_FALSE,
-                            reinterpret_cast<const float*>(pd.joint_palette.data()));
-                    }
+                if (!joint_palette.empty()) {
+                    upload_joint_palette_texture(impl_->joint_texture_,
+                        glGetUniformLocation(program, "u_joint_tex"), joint_palette);
                 }
             } else {
                 // Lighting — suppressed for "textured" mode (render_mode == 2).
@@ -2862,16 +3723,15 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
                     }
                 }
 
-                // ---- Joint matrices (skinning) ----
-                if (!pd.joint_palette.empty()) {
-                    const int jloc = glGetUniformLocation(program, "u_joint_matrices");
-                    if (jloc >= 0) {
-                        glUniformMatrix4fv(jloc,
-                            static_cast<GLsizei>(pd.joint_palette.size()),
-                            GL_FALSE,
-                            reinterpret_cast<const float*>(pd.joint_palette.data()));
-                    }
+                // ---- Joint matrices (skinning; bone texture, see helper) ----
+                if (!joint_palette.empty()) {
+                    upload_joint_palette_texture(impl_->joint_texture_,
+                        glGetUniformLocation(program, "u_joint_tex"), joint_palette);
                 }
+
+                // Forward shadow techniques (shadow mapping) bind their per-draw
+                // uniforms here; overlay techniques leave this a no-op.
+                impl_->shadow_technique_->bind(program);
             }
         }
 
@@ -2885,7 +3745,10 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
         }
     }
 
-    impl_->draw_shadow_volumes(view_proj);
+    // Overlay techniques (stencil / planar) draw their post-geometry pass here;
+    // forward techniques (shadow mapping) already applied inside the lit shader
+    // and leave this a no-op.
+    impl_->shadow_technique_->render(shadow_ctx);
 
     // ---- Particle instanced billboard draw ----
     if (!impl_->particle_batches_buf.empty()) {
@@ -3070,7 +3933,9 @@ void RenderSystem::draw_pending(const Mat4& view_proj) noexcept {
     glUseProgram(0);
     glActiveTexture(GL_TEXTURE0);
     glDisable(GL_DEPTH_TEST);
+#if !defined(MGL3D_PLATFORM_WEB)
     if (render_mode == 0) { glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); }
+#endif
 
     // ---- Debug line draw (submit_debug_line submissions) ----
     if (impl_->n_debug_lines > 0) {
@@ -3161,28 +4026,10 @@ void RenderSystem::shutdown_gl() noexcept {
     if (impl_->particle_white_tex != 0) { glDeleteTextures(1,      &impl_->particle_white_tex); impl_->particle_white_tex = 0; }
     if (impl_->debug_line_vao     != 0) { glDeleteVertexArrays(1, &impl_->debug_line_vao);      impl_->debug_line_vao     = 0; }
     if (impl_->debug_line_vbo     != 0) { glDeleteBuffers(1,      &impl_->debug_line_vbo);      impl_->debug_line_vbo     = 0; }
-    if (impl_->shadow_volume_vao  != 0) { glDeleteVertexArrays(1, &impl_->shadow_volume_vao);   impl_->shadow_volume_vao  = 0; }
-    if (impl_->shadow_volume_vbo  != 0) { glDeleteBuffers(1,      &impl_->shadow_volume_vbo);   impl_->shadow_volume_vbo  = 0; }
-    if (impl_->shadow_overlay_vao != 0) { glDeleteVertexArrays(1, &impl_->shadow_overlay_vao);  impl_->shadow_overlay_vao = 0; }
-    if (impl_->shadow_volume_program != 0) {
-        glDeleteProgram(impl_->shadow_volume_program);
-        impl_->shadow_volume_program = 0;
-        impl_->shadow_volume_vp_uniform = -1;
-        impl_->shadow_volume_opacity_uniform = -1;
-    }
-    if (impl_->shadow_overlay_program != 0) {
-        glDeleteProgram(impl_->shadow_overlay_program);
-        impl_->shadow_overlay_program = 0;
-        impl_->shadow_overlay_opacity_uniform = -1;
-    }
-    impl_->shadow_stencil_checked = false;
-    impl_->shadow_stencil_supported = false;
-    impl_->shadow_volume_vertices.clear();
-    impl_->shadow_planar_vertices.clear();
-    impl_->shadow_world_positions.clear();
-    impl_->shadow_projected_points.clear();
-    impl_->shadow_projected_hull.clear();
-    impl_->shadow_face_facing.clear();
+    if (impl_->joint_texture_     != 0) { glDeleteTextures(1,      &impl_->joint_texture_);     impl_->joint_texture_     = 0; }
+    // The active shadow strategy owns all its own GL resources.
+    if (impl_->shadow_technique_) { impl_->shadow_technique_->release(); }
+    impl_->shadow_casters.clear();
     impl_->gl_ready_ = false;
 }
 

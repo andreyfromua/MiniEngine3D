@@ -144,6 +144,26 @@ Per-view options: `tonemap`, `exposure`, `fog` (enabled, color, density),
 `bloom` (enabled, threshold, intensity), `vignette` (enabled, strength),
 `fxaa`, `color_matrix`.
 
+### Shadows
+
+The renderer casts shadows for visible meshes using a selectable technique,
+configured on the renderer (disabled by default):
+
+- `renderer.set_shadow_volume_settings(ShadowVolumeSettings)`
+- `renderer.shadow_volume_settings() → ShadowVolumeSettings`
+
+`ShadowVolumeSettings` fields: `enabled`, `method` (`ShadowMethod`), `opacity`,
+`extrusion_distance`, `max_volume_vertices`, `max_shadowed_spot_lights` (also
+caps the number of shadow-map lights).
+
+`ShadowMethod` values:
+
+| Method | Approach |
+|---|---|
+| `StencilVolumes` | Silhouette extrusion darkened via the stencil buffer; casts on any surface, most expensive |
+| `PlanarProjected` | Caster hulls flattened onto the ground plane; cheapest, but shadows land on the floor only |
+| `ShadowMap` | One depth map per shadow-casting light (a depth texture-array atlas) sampled with 3×3 PCF; casts on all surfaces |
+
 ### Debug Draw
 
 Submitted per-frame, allocation-free:
@@ -539,10 +559,10 @@ particle bursts, or audio one-shots.
 
 ### Quality Settings (mutable)
 
-`QualitySettings` fields: `shadow_quality` (Off/Standard/High),
-`height_mapping` (Off/Low/Standard), `render_scale` (0.75/0.875/1.0),
-`particle_capacity`, `soft_particles`, `effect_density`
-(Full/ReducedAtmosphere), `anisotropy`, `audio_voice_target`.
+`QualitySettings` fields: `preset`, `render_scale`, `shadow` (Off/Standard/High),
+`shadow_map_size` (shadow-map resolution in px), `height_mapping`
+(Off/Low/Standard), `particle_capacity`, `audio_voices`, `anisotropy`,
+`reduced_atmosphere`.
 
 Named presets:
 
@@ -567,7 +587,7 @@ A failed change retains the previous active settings with an actionable reason.
 
 ### Per-Frame Counters
 
-- `renderer.counters() → RenderCounters` — `draw_calls`, `triangles`, `submitted`, `culled`, `state_changes`, `particle_instances`, `texture_bytes`
+- `renderer.counters() → RenderCounters` — `draw_calls`, `triangles`, `submitted`, `culled`, `state_changes`, `program_binds`, `instanced_batches`, `particle_instances`, plus shadow diagnostics (`shadow_lights`, `shadow_casters`, `shadow_batches`)
 - `anim_system.counters() → AnimationCounters` — `samples_this_frame`, `palette_uploads`
 - `collision.counters() → CollisionCounters` — `queries`, `filter_callbacks`, `broad_phase_candidates`
 - `particle_system.counters() → ParticleCounters` — `live_particles`, `spawned_total`, `dropped_total`

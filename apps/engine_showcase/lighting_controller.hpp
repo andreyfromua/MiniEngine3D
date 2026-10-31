@@ -32,7 +32,7 @@ private:
     float dir_light_distance_{10.0f};
     std::vector<SpotLight> spot_lights_;
     std::vector<SpotLight> spot_lights_base_;
-    float spot_flicker_{1.0f};
+    float spot_flicker_{0.5f};
     PostProcessingProfile post_profile_{};
     ShadowVolumeSettings shadow_volume_settings_{};
 };

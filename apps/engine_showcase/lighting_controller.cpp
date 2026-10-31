@@ -12,6 +12,7 @@ void LightingController::initialize(EngineServices& services) {
     amb_light_.color = Color{0.4f, 0.5f, 0.7f, 1.0f};
     amb_light_.intensity = 0.25f;
     services.render().set_ambient_light(amb_light_);
+    services.render().set_spot_flicker(spot_flicker_);
 
     post_profile_.tonemap = true;
     post_profile_.exposure = 1.0f;
@@ -76,6 +77,11 @@ void LightingController::adopt_scene_lights(const SceneManifest& manifest, Engin
 
     spot_lights_ = spot_lights_base_;
     services.render().set_spot_lights(spot_lights_);
+
+    if (manifest.has_shadow) {
+        shadow_volume_settings_ = manifest.shadow;
+        services.render().set_shadow_volume_settings(shadow_volume_settings_);
+    }
 }
 
 void LightingController::set_tiled_spot_lights(float first_offset,

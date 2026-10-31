@@ -42,6 +42,12 @@ public:
     [[nodiscard]] bool has_source(const std::string& name) const;
     void clear();
 
+    // Register an engine-wide #define emitted into every processed shader (after
+    // the platform prologue, before per-call variant defines). Lets C++ own a
+    // single authoritative value for constants the GLSL must agree on (e.g.
+    // MGL3D_MAX_SHADOWS). Re-setting the same name overwrites it.
+    void set_global_define(std::string name, std::string value);
+
     // Expand `entry_name`, prepend the platform prologue and feature defines.
     [[nodiscard]] PreprocessResult process(
         const std::string& entry_name,
@@ -52,6 +58,7 @@ public:
 
 private:
     std::unordered_map<std::string, std::string> sources_;
+    std::vector<std::pair<std::string, std::string>> global_defines_;
 };
 
 }  // namespace mgl3d::detail

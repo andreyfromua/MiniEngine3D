@@ -17,8 +17,7 @@ namespace mgl3d::detail {
 namespace {
 
 #if defined(MGL3D_PLATFORM_WEB)
-constexpr const char* vertex_source = R"(
-#version 300 es
+constexpr const char* vertex_source = R"(#version 300 es
 layout(location = 0) in vec3 aPosition;
 uniform mat4 uMVP;
 void main() {
@@ -26,8 +25,7 @@ void main() {
 }
 )";
 
-constexpr const char* fragment_source = R"(
-#version 300 es
+constexpr const char* fragment_source = R"(#version 300 es
 precision mediump float;
 uniform vec4 uColor;
 out vec4 fragmentColor;
@@ -36,8 +34,7 @@ void main() {
 }
 )";
 #else
-constexpr const char* vertex_source = R"(
-#version 330 core
+constexpr const char* vertex_source = R"(#version 330 core
 layout(location = 0) in vec3 aPosition;
 uniform mat4 uMVP;
 void main() {
@@ -45,8 +42,7 @@ void main() {
 }
 )";
 
-constexpr const char* fragment_source = R"(
-#version 330 core
+constexpr const char* fragment_source = R"(#version 330 core
 uniform vec4 uColor;
 out vec4 fragmentColor;
 void main() {
@@ -84,6 +80,14 @@ Status compile_shader(
     Logger& logger
 ) {
     shader = glCreateShader(type);
+    if (shader == 0) {
+        // WebGL hands back a null shader when the drawing context is lost or was
+        // never made current; glShaderSource would then throw a raw TypeError. Fail
+        // cleanly instead so the loss is reported, not crashed on.
+        const std::string message = "glCreateShader returned 0 (WebGL context lost?)";
+        logger.write({LogLevel::error, "renderer.shader", message});
+        return Status::failure(StatusCode::shader_compilation_failed, message);
+    }
     glShaderSource(shader, 1, &source, nullptr);
     glCompileShader(shader);
 

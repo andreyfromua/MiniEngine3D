@@ -57,6 +57,13 @@ bool ShaderPreprocessor::has_source(const std::string& name) const {
 
 void ShaderPreprocessor::clear() { sources_.clear(); }
 
+void ShaderPreprocessor::set_global_define(std::string name, std::string value) {
+    for (auto& [n, v] : global_defines_) {
+        if (n == name) { v = std::move(value); return; }
+    }
+    global_defines_.emplace_back(std::move(name), std::move(value));
+}
+
 PreprocessResult ShaderPreprocessor::process(
     const std::string& entry_name,
     const ShaderStage stage,
@@ -77,6 +84,10 @@ PreprocessResult ShaderPreprocessor::process(
         if (stage == ShaderStage::Fragment) {
             emit("precision highp float;", "<prologue>", 2);
             emit("precision highp int;", "<prologue>", 3);
+            // GLSL ES 3.00 fragment shaders have no default precision for array
+            // samplers, so the shadow-map atlas (sampler2DArray) needs one or the
+            // shader fails to compile on WebGL2. Harmless when the type is unused.
+            emit("precision highp sampler2DArray;", "<prologue>", 4);
         }
         emit("#define MGL3D_WEB 1", "<prologue>", 4);
     } else {
@@ -86,6 +97,11 @@ PreprocessResult ShaderPreprocessor::process(
     emit(stage == ShaderStage::Vertex ? "#define MGL3D_VERTEX_STAGE 1"
                                       : "#define MGL3D_FRAGMENT_STAGE 1",
          "<prologue>", 5);
+
+    // ---- Engine-wide defines (single authoritative values from C++) --------
+    for (const auto& [name, value] : global_defines_) {
+        emit("#define " + name + " " + value, "<engine>", 0);
+    }
 
     // ---- Variant / feature defines -------------------------
     for (const auto& [name, value] : defines) {

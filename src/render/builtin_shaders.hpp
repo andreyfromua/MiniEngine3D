@@ -87,17 +87,21 @@ float mgl3d_vnoise(vec2 p) {
 )glsl";
 
 inline constexpr const char* k_shadow_glsl = R"glsl(
-// 3x3 PCF shadow sampling.
-float sample_shadow_pcf(sampler2D shadow_map, vec4 light_space_pos, float bias) {
-    vec3  proj         = light_space_pos.xyz / light_space_pos.w;
-    proj               = proj * 0.5 + 0.5;
-    if (proj.z > 1.0) { return 1.0; }
+// 3x3 PCF shadow sampling against one layer of a shadow-map atlas (texture array).
+// Returns 1.0 = fully lit, 0.0 = fully shadowed. A negative layer means "no map".
+float sample_shadow_atlas_pcf(sampler2DArray atlas, int layer, vec4 light_space_pos, float bias) {
+    if (layer < 0 || light_space_pos.w <= 0.0) { return 1.0; }
+    vec3 proj = light_space_pos.xyz / light_space_pos.w;
+    proj      = proj * 0.5 + 0.5;
+    // Outside the light frustum -> fully lit (no coverage).
+    if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0
+            || proj.y < 0.0 || proj.y > 1.0) { return 1.0; }
     float current_depth = proj.z - bias;
-    vec2  ts            = 1.0 / vec2(textureSize(shadow_map, 0));
+    vec2  ts            = 1.0 / vec2(textureSize(atlas, 0).xy);
     float shadow        = 0.0;
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
-            float d = texture(shadow_map, proj.xy + vec2(x, y) * ts).r;
+            float d = texture(atlas, vec3(proj.xy + vec2(x, y) * ts, float(layer))).r;
             shadow += (d >= current_depth) ? 1.0 : 0.0;
         }
     }
@@ -115,7 +119,16 @@ layout(location = 3) in vec2 a_uv;
 #ifdef WITH_SKIN
 layout(location = 5) in vec4 a_joints;
 layout(location = 6) in vec4 a_weights;
-uniform mat4 u_joint_matrices[128];
+// Joint palette delivered as an RGBA32F bone texture (4 texels/joint, one per
+// matrix column) so skinning is not bounded by MAX_VERTEX_UNIFORM_VECTORS, which
+// mobile GLES3/WebGL2 guarantees only as 256 (a mat4[128] array overflows it).
+uniform highp sampler2D u_joint_tex;
+mat4 mgl_joint_matrix(int i) {
+    return mat4(texelFetch(u_joint_tex, ivec2(0, i), 0),
+                texelFetch(u_joint_tex, ivec2(1, i), 0),
+                texelFetch(u_joint_tex, ivec2(2, i), 0),
+                texelFetch(u_joint_tex, ivec2(3, i), 0));
+}
 #endif
 
 uniform mat4 u_mvp;
@@ -134,10 +147,10 @@ void main() {
     vec3 tan = a_tangent.xyz;
 #ifdef WITH_SKIN
     mat4 skin_mat =
-        a_weights.x * u_joint_matrices[int(a_joints.x)] +
-        a_weights.y * u_joint_matrices[int(a_joints.y)] +
-        a_weights.z * u_joint_matrices[int(a_joints.z)] +
-        a_weights.w * u_joint_matrices[int(a_joints.w)];
+        a_weights.x * mgl_joint_matrix(int(a_joints.x)) +
+        a_weights.y * mgl_joint_matrix(int(a_joints.y)) +
+        a_weights.z * mgl_joint_matrix(int(a_joints.z)) +
+        a_weights.w * mgl_joint_matrix(int(a_joints.w));
     mat3 skin_rot = mat3(skin_mat);
     pos = (skin_mat * vec4(pos, 1.0)).xyz;
     nor = skin_rot * nor;
@@ -172,7 +185,7 @@ uniform vec3  u_ambient_color;
 uniform float u_ambient_intensity;
 
 // Spot lights (KHR_lights_punctual). u_spot_count == 0 disables them.
-#define MGL3D_MAX_SPOTS 8
+// MGL3D_MAX_SPOTS is injected by the preprocessor from the C++ kMaxSpotLights.
 uniform int   u_spot_count;
 uniform vec3  u_spot_pos[MGL3D_MAX_SPOTS];
 uniform vec3  u_spot_dir[MGL3D_MAX_SPOTS];       // normalized cone axes
@@ -211,8 +224,11 @@ uniform sampler2D u_emissive_tex;
 #endif
 #ifdef WITH_SHADOW
 #include "shadow.glsl"
-uniform sampler2D u_shadow_map;
-uniform mat4      u_light_view_proj;
+// MGL3D_MAX_SHADOWS is injected by the preprocessor from the C++ kMaxShadowMaps.
+uniform sampler2DArray u_shadow_atlas;                     // depth maps, one per shadowing light
+uniform mat4 u_shadow_vp[MGL3D_MAX_SHADOWS];               // world -> light clip, per layer
+uniform int  u_dir_shadow_layer;                           // atlas layer for the directional light, or -1
+uniform int  u_spot_shadow_layer[MGL3D_MAX_SPOTS];         // atlas layer per spot light, or -1
 #endif
 
 out vec4 frag_color;
@@ -249,13 +265,14 @@ void main() {
     vec3 color = eval_pbr_direct(base.rgb, metallic, roughness,
                                   N, V, L, u_light_color, u_light_intensity);
 
-    float shadow_factor = 1.0;
 #ifdef WITH_SHADOW
-    float bias    = max(0.005 * (1.0 - dot(N, L)), 0.0005);
-    vec4  sc      = u_light_view_proj * vec4(v_world_pos, 1.0);
-    shadow_factor = sample_shadow_pcf(u_shadow_map, sc, bias);
+    // Directional light: attenuate by its own shadow-map layer, if it has one.
+    if (u_dir_shadow_layer >= 0) {
+        vec4 dsc   = u_shadow_vp[u_dir_shadow_layer] * vec4(v_world_pos, 1.0);
+        float bias = max(0.005 * (1.0 - dot(N, L)), 0.0005);
+        color *= sample_shadow_atlas_pcf(u_shadow_atlas, u_dir_shadow_layer, dsc, bias);
+    }
 #endif
-    color *= shadow_factor;
 
     // ---- Spot lights (punctual), with optional torch-fire flicker ----
     for (int i = 0; i < u_spot_count; ++i) {
@@ -315,6 +332,16 @@ void main() {
             atten  *= rf * rf;
         }
         float scale = u_spot_intensity[i] * cone * atten * flick;
+#ifdef WITH_SHADOW
+        // Each spot samples its own atlas layer, so every torch shadows the
+        // casters it lights - not just one chosen light.
+        int spot_layer = u_spot_shadow_layer[i];
+        if (spot_layer >= 0) {
+            vec4 ssc   = u_shadow_vp[spot_layer] * vec4(v_world_pos, 1.0);
+            float bias = max(0.0025 * (1.0 - dot(N, Ls)), 0.0004);
+            scale *= sample_shadow_atlas_pcf(u_shadow_atlas, spot_layer, ssc, bias);
+        }
+#endif
         if (scale > 0.0) {
             color += eval_pbr_direct(base.rgb, metallic, roughness,
                                      N, V, Ls, u_spot_color[i], scale);

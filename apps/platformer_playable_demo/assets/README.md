@@ -12,6 +12,30 @@ No character is downloaded automatically. Obtain assets from their original
 provider under the applicable terms, or supply a character you created. A fresh
 clone does not include the original Ninja or its custom animation set.
 
+## Private assets for project collaborators
+
+The owner and collaborators on this project can obtain the original local asset
+from [MiniEngine3DAssets](https://github.com/andreyfromua/MiniEngine3DAssets), a
+separate private repository. Access must be granted by the owner; GitHub may show
+a 404 page when you are not signed in with an authorized account. Public users
+can supply their own character using the instructions below.
+
+With `MiniEngine3D` checked out under `~/src`, clone the assets alongside it:
+
+```sh
+git clone git@github.com:andreyfromua/MiniEngine3DAssets.git ~/src/MiniEngine3DAssets
+cp ~/src/MiniEngine3DAssets/Mixamo_Ninja_Animated_Optimized.webp2k.glb \
+  ~/src/MiniEngine3D/apps/platformer_playable_demo/assets/
+```
+
+Skip the clone command if you already have that checkout. Back up any custom
+character at the destination before replacing it. The copied GLB stays ignored
+in this public repository. Rebuild the browser target after updating it.
+
+Private access is for this project's team; it does not grant permission to
+redistribute the underlying Mixamo asset. The private repository is optional and
+is not a submodule or an automatic download dependency.
+
 ## Use the existing scene configuration
 
 1. Export your character as a self-contained glTF 2.0 binary (`.glb`), including

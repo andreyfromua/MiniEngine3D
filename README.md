@@ -25,6 +25,11 @@ locally for the playable demo and showcase scenes. See
 [character setup and redistribution notes](apps/platformer_playable_demo/assets/README.md).
 Cleanup preserves these local models.
 
+Project collaborators can obtain the original character from the private
+[MiniEngine3DAssets](https://github.com/andreyfromua/MiniEngine3DAssets) repository;
+see the [private asset setup instructions](apps/platformer_playable_demo/assets/README.md#private-assets-for-project-collaborators).
+Public users can supply their own character without access to that repository.
+
 ## Native build
 
 Prerequisites are CMake 3.25+, a C++20 compiler, GLFW 3.4 or dependency-fetch access, Python, and Git. GLAD 2.0.8 is generated from its pinned source revision during configuration.

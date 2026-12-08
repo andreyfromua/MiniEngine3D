@@ -111,6 +111,9 @@ function(mgl3d_fetch_common_dependencies)
         GIT_REPOSITORY https://github.com/g-truc/glm.git
         GIT_TAG ${MGL3D_GLM_VERSION}
         GIT_SHALLOW TRUE
+        # Third-party headers: keep the engine's -Werror flags out of GLM
+        # (GCC flags sign conversions inside glm/detail/qualifier.hpp).
+        SYSTEM
     )
     FetchContent_MakeAvailable(glm)
 endfunction()
@@ -188,6 +191,9 @@ function(mgl3d_configure_dependencies)
     )
     FetchContent_MakeAvailable(glad)
     glad_add_library(mgl3d_glad STATIC REPRODUCIBLE LOADER API gl:core=3.3)
+    # The static loader is linked into the shared mgl3d library; on Linux that
+    # requires position-independent code (macOS builds PIC by default).
+    set_target_properties(mgl3d_glad PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endfunction()
 
 function(mgl3d_fetch_imgui_dependencies)

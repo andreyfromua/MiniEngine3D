@@ -17,7 +17,7 @@ struct Vec2 {
     float y{0.0f};
 
     constexpr Vec2() = default;
-    constexpr Vec2(float x, float y) noexcept : x(x), y(y) {}
+    constexpr Vec2(float vx, float vy) noexcept : x(vx), y(vy) {}
     explicit constexpr Vec2(float scalar) noexcept : x(scalar), y(scalar) {}
 
     [[nodiscard]] constexpr float& operator[](int i) noexcept { return (&x)[i]; }
@@ -63,9 +63,9 @@ struct Vec3 {
     float z{0.0f};
 
     constexpr Vec3() = default;
-    constexpr Vec3(float x, float y, float z) noexcept : x(x), y(y), z(z) {}
+    constexpr Vec3(float vx, float vy, float vz) noexcept : x(vx), y(vy), z(vz) {}
     explicit constexpr Vec3(float scalar) noexcept : x(scalar), y(scalar), z(scalar) {}
-    constexpr Vec3(Vec2 xy, float z) noexcept : x(xy.x), y(xy.y), z(z) {}
+    constexpr Vec3(Vec2 xy, float vz) noexcept : x(xy.x), y(xy.y), z(vz) {}
 
     [[nodiscard]] constexpr float& operator[](int i) noexcept { return (&x)[i]; }
     [[nodiscard]] constexpr float operator[](int i) const noexcept { return (&x)[i]; }
@@ -122,10 +122,10 @@ struct Vec4 {
     float w{0.0f};
 
     constexpr Vec4() = default;
-    constexpr Vec4(float x, float y, float z, float w) noexcept : x(x), y(y), z(z), w(w) {}
+    constexpr Vec4(float vx, float vy, float vz, float vw) noexcept : x(vx), y(vy), z(vz), w(vw) {}
     explicit constexpr Vec4(float scalar) noexcept : x(scalar), y(scalar), z(scalar), w(scalar) {}
-    constexpr Vec4(Vec3 xyz, float w) noexcept : x(xyz.x), y(xyz.y), z(xyz.z), w(w) {}
-    constexpr Vec4(Vec2 xy, float z, float w) noexcept : x(xy.x), y(xy.y), z(z), w(w) {}
+    constexpr Vec4(Vec3 xyz, float vw) noexcept : x(xyz.x), y(xyz.y), z(xyz.z), w(vw) {}
+    constexpr Vec4(Vec2 xy, float vz, float vw) noexcept : x(xy.x), y(xy.y), z(vz), w(vw) {}
 
     [[nodiscard]] constexpr float& operator[](int i) noexcept { return (&x)[i]; }
     [[nodiscard]] constexpr float operator[](int i) const noexcept { return (&x)[i]; }
@@ -251,7 +251,7 @@ struct Quat {
     float w{1.0f};
 
     constexpr Quat() = default;
-    constexpr Quat(float x, float y, float z, float w) noexcept : x(x), y(y), z(z), w(w) {}
+    constexpr Quat(float qx, float qy, float qz, float qw) noexcept : x(qx), y(qy), z(qz), w(qw) {}
 
     [[nodiscard]] constexpr bool operator==(Quat rhs) const noexcept {
         return x == rhs.x && y == rhs.y && z == rhs.z && w == rhs.w;
@@ -290,7 +290,8 @@ struct Color {
     float a{1.0f};
 
     constexpr Color() = default;
-    constexpr Color(float r, float g, float b, float a = 1.0f) noexcept : r(r), g(g), b(b), a(a) {}
+    constexpr Color(float red, float green, float blue, float alpha = 1.0f) noexcept
+        : r(red), g(green), b(blue), a(alpha) {}
 
     [[nodiscard]] constexpr Vec3 rgb() const noexcept { return {r, g, b}; }
     [[nodiscard]] constexpr Vec4 rgba() const noexcept { return {r, g, b, a}; }
@@ -327,8 +328,8 @@ struct Rect {
     float height{0.0f};
 
     constexpr Rect() = default;
-    constexpr Rect(float x, float y, float width, float height) noexcept
-        : x(x), y(y), width(width), height(height) {}
+    constexpr Rect(float rect_x, float rect_y, float rect_width, float rect_height) noexcept
+        : x(rect_x), y(rect_y), width(rect_width), height(rect_height) {}
 
     [[nodiscard]] constexpr Vec2 min_point() const noexcept { return {x, y}; }
     [[nodiscard]] constexpr Vec2 max_point() const noexcept { return {x + width, y + height}; }
@@ -358,7 +359,8 @@ struct Ray {
     Vec3 direction{0.0f, 0.0f, -1.0f};
 
     constexpr Ray() = default;
-    constexpr Ray(Vec3 origin, Vec3 direction) noexcept : origin(origin), direction(direction) {}
+    constexpr Ray(Vec3 ray_origin, Vec3 ray_direction) noexcept
+        : origin(ray_origin), direction(ray_direction) {}
 
     [[nodiscard]] constexpr Vec3 at(float t) const noexcept {
         return {origin.x + direction.x * t, origin.y + direction.y * t, origin.z + direction.z * t};
@@ -377,7 +379,8 @@ struct Plane {
     float distance{0.0f};
 
     constexpr Plane() = default;
-    constexpr Plane(Vec3 normal, float distance) noexcept : normal(normal), distance(distance) {}
+    constexpr Plane(Vec3 plane_normal, float plane_distance) noexcept
+        : normal(plane_normal), distance(plane_distance) {}
 
     [[nodiscard]] constexpr float signed_distance(Vec3 p) const noexcept {
         return dot(normal, p) + distance;
@@ -407,7 +410,7 @@ struct Aabb {
     };
 
     constexpr Aabb() = default;
-    constexpr Aabb(Vec3 min, Vec3 max) noexcept : min(min), max(max) {}
+    constexpr Aabb(Vec3 min_corner, Vec3 max_corner) noexcept : min(min_corner), max(max_corner) {}
 
     [[nodiscard]] constexpr Vec3 center() const noexcept {
         return {(min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f, (min.z + max.z) * 0.5f};
@@ -457,7 +460,8 @@ struct Sphere {
     float radius{0.0f};
 
     constexpr Sphere() = default;
-    constexpr Sphere(Vec3 center, float radius) noexcept : center(center), radius(radius) {}
+    constexpr Sphere(Vec3 sphere_center, float sphere_radius) noexcept
+        : center(sphere_center), radius(sphere_radius) {}
 
     [[nodiscard]] constexpr bool contains(Vec3 p) const noexcept {
         return (p - center).length_squared() <= radius * radius;

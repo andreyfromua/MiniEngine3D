@@ -32,7 +32,17 @@ Public users can supply their own character without access to that repository.
 
 ## Native build
 
-Prerequisites are CMake 3.25+, a C++20 compiler, GLFW 3.4 or dependency-fetch access, Python, and Git. GLAD 2.0.8 is generated from its pinned source revision during configuration.
+Prerequisites are CMake 3.25+, a C++20 compiler, GLFW 3.4 or dependency-fetch access, Python with Jinja2, and Git. GLAD 2.0.8 is generated from its pinned source revision during configuration. When the Python that CMake finds lacks Jinja2, point it at one that has it with `-DPython_EXECUTABLE=/path/to/python`.
+
+On Ubuntu 24.04 (tested with GCC 13 on ARM64), the distribution's GLFW is 3.3, so configuration fetches and builds GLFW 3.4, which needs the X11 and Wayland headers:
+
+```sh
+sudo apt install build-essential cmake ninja-build python3-jinja2 \
+  libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+  libxkbcommon-dev libwayland-dev wayland-protocols libgl-dev
+```
+
+Tests that open a window need a display; from an SSH session, set `DISPLAY` and `XAUTHORITY` to the logged-in desktop session's values.
 
 1. Configure with `cmake --preset native-debug`.
 2. Build with `cmake --build --preset native-debug`.

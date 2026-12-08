@@ -53,6 +53,28 @@ Use `--hidden --no-vsync --frames 3` for a bounded native smoke run.
 
 When the pinned GLAD source cannot be downloaded, macOS developers can configure with `-DMGL3D_USE_APPLE_SYSTEM_OPENGL=ON`. This uses exported Apple OpenGL symbols only as an offline development fallback; it does not satisfy the E0 GLAD release gate.
 
+
+## Using the engine from another project
+
+Add it with FetchContent (or `add_subdirectory`) and link `MGL3D::mgl3d`:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(mgl3d
+    GIT_REPOSITORY git@github.com:andreyfromua/MiniEngine3D.git
+    GIT_TAG <commit>)
+FetchContent_MakeAvailable(mgl3d)
+target_link_libraries(my_app PRIVATE MGL3D::mgl3d)
+```
+
+As a subproject the engine builds only the library: `MGL3D_BUILD_SAMPLES` and
+`MGL3D_BUILD_TESTS` default to on only when it is the top-level project.
+`MGL3D_BUILD_IMGUI` (on by default) provides `mgl3d_imgui`, Dear ImGui with
+the GLFW and OpenGL 3 backends, for applications that draw their own panels in
+`Application::on_imgui`. To work on the engine and an application together,
+point FetchContent at a local checkout with
+`-DFETCHCONTENT_SOURCE_DIR_MGL3D=/path/to/MiniEngine3D`.
+
 ## Standalone applications
 
 ### engine_smoke

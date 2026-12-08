@@ -11,8 +11,21 @@ include(CTest)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-option(MGL3D_BUILD_SAMPLES "Build standalone engine samples" ON)
-option(MGL3D_BUILD_TESTS "Build engine verification targets" ${BUILD_TESTING})
+# Samples and tests default to on only when the engine is the top-level
+# project, so a host application that adds it with FetchContent or
+# add_subdirectory builds just the library.
+if(PROJECT_IS_TOP_LEVEL)
+    set(_mgl3d_tests_default ${BUILD_TESTING})
+else()
+    set(_mgl3d_tests_default OFF)
+endif()
+option(MGL3D_BUILD_SAMPLES "Build standalone engine samples" ${PROJECT_IS_TOP_LEVEL})
+option(MGL3D_BUILD_TESTS "Build engine verification targets" ${_mgl3d_tests_default})
+option(
+    MGL3D_BUILD_IMGUI
+    "Provide the mgl3d_imgui target (Dear ImGui with the engine's GLFW/OpenGL backends) for host applications"
+    ON
+)
 option(MGL3D_FETCH_DEPENDENCIES "Fetch dependencies unavailable on the host" ON)
 option(MGL3D_USE_SYSTEM_GLFW "Prefer a system GLFW package for native builds" ON)
 option(
@@ -118,12 +131,13 @@ set_target_properties(
         EXPORT_NAME mgl3d
 )
 
+if(MGL3D_FETCH_DEPENDENCIES AND (MGL3D_BUILD_IMGUI OR MGL3D_BUILD_SAMPLES))
+    mgl3d_fetch_imgui_dependencies()
+endif()
+
 if(MGL3D_BUILD_SAMPLES)
     add_subdirectory(apps/engine_smoke)
     add_subdirectory(apps/particle_lab)    # E5f particle laboratory
-    if(MGL3D_FETCH_DEPENDENCIES)
-        mgl3d_fetch_imgui_dependencies()
-    endif()
     add_subdirectory(apps/engine_showcase) # E6 interactive engine showcase
     add_subdirectory(apps/platformer_playable_demo) # E7 single-scene WebGL2 browser demo
 endif()

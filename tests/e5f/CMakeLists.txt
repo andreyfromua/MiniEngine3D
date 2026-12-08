@@ -23,3 +23,13 @@ target_compile_features(e5f_public_header_smoke PRIVATE cxx_std_20)
 mgl3d_enable_strict_warnings(e5f_public_header_smoke)
 add_test(NAME e5f.public_header_smoke COMMAND e5f_public_header_smoke)
 set_tests_properties(e5f.public_header_smoke PROPERTIES LABELS "e5f")
+
+# Frame capture needs a window, so it runs with the graphics tests.
+if(NOT EMSCRIPTEN)
+    add_executable(e5f_frame_capture frame_capture_app.cpp)
+    target_link_libraries(e5f_frame_capture PRIVATE MGL3D::mgl3d)
+    target_compile_features(e5f_frame_capture PRIVATE cxx_std_20)
+    mgl3d_enable_strict_warnings(e5f_frame_capture)
+    add_test(NAME e5f.frame_capture COMMAND e5f_frame_capture)
+    set_tests_properties(e5f.frame_capture PROPERTIES TIMEOUT 20 LABELS "e5f;graphics")
+endif()

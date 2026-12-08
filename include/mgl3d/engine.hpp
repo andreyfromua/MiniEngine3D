@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 #include <memory>
 #include <string>
 
@@ -116,6 +117,13 @@ public:
     // Returns the native window handle for platform integration (e.g., Dear ImGui).
     // Native builds: GLFWwindow* cast to void*.  Browser builds: nullptr.
     [[nodiscard]] void* native_window_handle() const noexcept;
+
+    // Copies the frame just drawn as RGBA8 rows, top row first, at framebuffer
+    // resolution (screenshots, golden-image tests). Call it from
+    // Application::on_imgui, after the scene is drawn and before the frame is
+    // presented; anywhere else it returns StatusCode::invalid_state. To include
+    // ImGui panels, render them first.
+    [[nodiscard]] Status capture_frame(std::vector<std::uint8_t>& out_rgba, int& out_width, int& out_height);
 
 private:
     friend class Engine;

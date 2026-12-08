@@ -172,6 +172,16 @@ Submitted per-frame, allocation-free:
 - `renderer.debug_draw_aabb(Aabb, Color)`
 - `renderer.debug_draw_sphere(Vec3 center, float radius, Color)`
 
+### Frame Capture
+
+- `services.capture_frame(std::vector<uint8_t>& rgba, int& width, int& height) → Status`
+
+Copies the frame just drawn as RGBA8 rows, top row first, at framebuffer
+resolution (screenshots, golden-image tests). Valid only inside
+`Application::on_imgui`, after the scene is drawn and before present;
+elsewhere it returns `invalid_state`. Render ImGui first to include it.
+`renderer.read_back_buffer(width, height, rgba)` is the underlying read.
+
 ---
 
 ## 5. Asset System

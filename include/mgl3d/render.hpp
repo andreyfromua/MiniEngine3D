@@ -814,6 +814,13 @@ public:
     void submit_debug_sphere(Vec3 center, float radius, Color color) noexcept;
     void clear_debug_submissions() noexcept;
 
+    // -- Frame read-back ---------------------------------------
+    // Reads width x height pixels of the default framebuffer's back buffer as
+    // RGBA8 rows, top row first. Valid between drawing a frame and presenting
+    // it; host applications call EngineServices::capture_frame, which supplies
+    // the framebuffer size and checks the timing.
+    [[nodiscard]] Status read_back_buffer(int width, int height, std::vector<std::uint8_t>& out_rgba);
+
     // -- Particle batch submission (E5f) ---------------------
     void submit_particle_batch(const ParticleBatchDesc& batch) noexcept;
     void clear_particle_submissions() noexcept;

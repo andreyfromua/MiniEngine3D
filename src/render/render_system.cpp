@@ -3388,6 +3388,45 @@ void RenderSystem::submit_debug_sphere(Vec3 center, float radius, Color color) n
     ++impl_->counters.debug_spheres;
 }
 
+Status RenderSystem::read_back_buffer(int width, int height, std::vector<std::uint8_t>& out_rgba) {
+    if (width <= 0 || height <= 0) {
+        return Status::failure(StatusCode::invalid_argument, "read_back_buffer: empty framebuffer size");
+    }
+    const auto row_bytes = static_cast<std::size_t>(width) * 4u;
+    out_rgba.resize(row_bytes * static_cast<std::size_t>(height));
+
+    GLint prev_read_fbo = 0;
+    GLint prev_pack_alignment = 4;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &prev_pack_alignment);
+    while (glGetError() != GL_NO_ERROR) {}  // report only this read's errors
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+#if !defined(MGL3D_PLATFORM_WEB)
+    glReadBuffer(GL_BACK);
+#endif
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, out_rgba.data());
+    const GLenum error = glGetError();
+    glPixelStorei(GL_PACK_ALIGNMENT, prev_pack_alignment);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read_fbo));
+    if (error != GL_NO_ERROR) {
+        return Status::failure(StatusCode::runtime_failure,
+                               "read_back_buffer: glReadPixels failed (GL error " + std::to_string(error) + ")");
+    }
+
+    // OpenGL rows start at the bottom; images start at the top.
+    std::vector<std::uint8_t> row(row_bytes);
+    for (int y = 0; y < height / 2; ++y) {
+        std::uint8_t* top = out_rgba.data() + static_cast<std::size_t>(y) * row_bytes;
+        std::uint8_t* bottom = out_rgba.data() + static_cast<std::size_t>(height - 1 - y) * row_bytes;
+        std::memcpy(row.data(), top, row_bytes);
+        std::memcpy(top, bottom, row_bytes);
+        std::memcpy(bottom, row.data(), row_bytes);
+    }
+    return Status::success();
+}
+
 void RenderSystem::clear_debug_submissions() noexcept {
     impl_->n_debug_lines   = 0;
     impl_->n_debug_aabbs   = 0;

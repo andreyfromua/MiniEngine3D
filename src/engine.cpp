@@ -62,6 +62,7 @@ struct Engine::Impl final {
     EngineState state{EngineState::Uninitialized};
     bool application_started{false};
     bool exit_requested{false};
+    bool overlay_phase{false};  // inside Application::on_imgui: the frame is drawn, not yet presented
 
     // Timing
     double start_seconds{0.0};
@@ -243,7 +244,9 @@ struct Engine::Impl final {
         // 6. Render, overlay (ImGui), and present
         renderer.render(elapsed, render_system.last_view_proj(), false);
         render_system.draw_pending(render_system.last_view_proj());
+        overlay_phase = true;  // capture_frame is valid here
         application->on_imgui();
+        overlay_phase = false;
         platform.present();
         ++frame_index;
 
@@ -349,6 +352,24 @@ UiSystem& EngineServices::ui() noexcept {
 void* EngineServices::native_window_handle() const noexcept {
     if (!engine_ || !engine_->impl_) { return nullptr; }
     return engine_->impl_->platform.native_window_handle();
+}
+
+Status EngineServices::capture_frame(std::vector<std::uint8_t>& out_rgba, int& out_width, int& out_height) {
+    out_width = 0;
+    out_height = 0;
+    if (!engine_ || !engine_->impl_ || !engine_->impl_->overlay_phase) {
+        return Status::failure(StatusCode::invalid_state,
+                               "capture_frame: call from Application::on_imgui, after the frame is drawn");
+    }
+    auto& impl = *engine_->impl_;
+    const int width = impl.platform.width();
+    const int height = impl.platform.height();
+    const Status status = impl.render_system.read_back_buffer(width, height, out_rgba);
+    if (status) {
+        out_width = width;
+        out_height = height;
+    }
+    return status;
 }
 
 // ============================================================

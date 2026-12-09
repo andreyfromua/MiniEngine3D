@@ -117,3 +117,43 @@ TEST_CASE("Texture memory accounting reflects allocated formats") {
     REQUIRE(render.create_texture(mipped, texture2).is_ok());
     CHECK(render.texture_memory_bytes() > 256ull * 256ull * 4ull * 2ull);
 }
+
+TEST_CASE("update_texture validates the handle, size and format; accounting unchanged") {
+    RenderSystem render;  // headless: validation only
+    TextureDesc desc;
+    desc.width = 3;
+    desc.height = 2;
+    desc.format = TextureFormat::RGBA8;
+    desc.generate_mips = false;
+    TextureHandle texture;
+    REQUIRE(render.create_texture(desc, texture).is_ok());  // no pixels: filled later
+    const std::uint64_t bytes = render.texture_memory_bytes();
+
+    std::vector<std::uint8_t> frame(3u * 2u * 4u, 0x80);
+    CHECK(render.update_texture(texture, frame).is_ok());
+    CHECK(render.update_texture(texture, frame).is_ok());
+    CHECK(render.texture_memory_bytes() == bytes);
+    CHECK(render.native_texture_handle(texture) == 0);  // nothing on a GPU in headless mode
+
+    frame.pop_back();
+    const Status short_frame = render.update_texture(texture, frame);
+    CHECK_FALSE(short_frame.is_ok());
+    CHECK(short_frame.code() == StatusCode::invalid_argument);
+    CHECK_FALSE(render.update_texture(TextureHandle{}, frame).is_ok());
+    CHECK(render.native_texture_handle(TextureHandle{}) == 0);
+
+    // R8 rows of odd width are tightly packed: 3 bytes per row, not 4.
+    TextureDesc gray = desc;
+    gray.format = TextureFormat::R8;
+    TextureHandle gray_texture;
+    REQUIRE(render.create_texture(gray, gray_texture).is_ok());
+    CHECK(render.update_texture(gray_texture, std::vector<std::uint8_t>(6, 1)).is_ok());
+    CHECK_FALSE(render.update_texture(gray_texture, std::vector<std::uint8_t>(8, 1)).is_ok());
+
+    // HDR formats have no CPU upload.
+    TextureDesc hdr = desc;
+    hdr.format = TextureFormat::RGBA16F;
+    TextureHandle hdr_texture;
+    REQUIRE(render.create_texture(hdr, hdr_texture).is_ok());
+    CHECK_FALSE(render.update_texture(hdr_texture, std::vector<std::uint8_t>(3u * 2u * 8u, 0)).is_ok());
+}

@@ -117,6 +117,23 @@ Joints0, Weights0).
 depth, compressed), mip count, pixel data.
 
 - `renderer.create_texture(TextureDesc, TextureHandle&) → Status`
+- `renderer.update_texture(TextureHandle, std::span<const uint8_t> pixels) → Status`
+- `renderer.native_texture_handle(TextureHandle) → uint64_t`
+
+`update_texture` replaces all of a texture's pixels, for images that change
+every frame (a video feed). The data must be width × height pixels of the
+texture's format (RGBA8, RGBA8 sRGB, R8 or RG8), rows top first and tightly
+packed; anything else returns `invalid_argument`. A texture created with no
+pixels gets its GPU copy on the first update. Mipmaps are regenerated when
+the texture was created with them; memory accounting doesn't change.
+Headless, it only validates.
+
+`native_texture_handle` gives the backend's name for the texture (an OpenGL
+texture name) to UI integration code, for example
+`ImGui::Image(static_cast<ImTextureID>(handle), size)`. It is 0 for an
+invalid handle, in headless mode and before the texture has pixels on the
+GPU. Like `native_window_handle`, it is an exception to keeping backend types
+out of the API ([ADR-0002](decisions/0002-native-texture-handle.md)).
 
 Sampler options: nearest/linear/trilinear filtering, repeat/clamp/mirror
 wrapping, anisotropy.

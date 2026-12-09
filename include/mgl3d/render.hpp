@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -709,6 +710,17 @@ public:
     // -- Meshes / textures / samplers / targets --------------
     [[nodiscard]] Status create_mesh(const MeshDesc& desc, MeshHandle& out_handle, MeshInfo& out_info);
     [[nodiscard]] Status create_texture(const TextureDesc& desc, TextureHandle& out_handle);
+    // Replace all of a texture's pixels, for images that change (a video frame).
+    // `pixels` must hold width x height pixels of the texture's format, rows
+    // top first and tightly packed (RGBA8, RGBA8_SRGB, R8 or RG8). A texture
+    // created without pixels gets its GPU copy on the first update. Mipmaps are
+    // regenerated if the texture was created with generate_mips. Memory
+    // accounting is unchanged. Headless: validates only.
+    [[nodiscard]] Status update_texture(TextureHandle texture, std::span<const std::uint8_t> pixels);
+    // The backend's texture name, for UI integration code such as ImGui::Image
+    // (an OpenGL texture name). 0 for an invalid handle, in headless mode, and
+    // before the texture has pixels on the GPU. See ADR-0002.
+    [[nodiscard]] std::uint64_t native_texture_handle(TextureHandle texture) const noexcept;
     [[nodiscard]] Status create_sampler(const SamplerDesc& desc, SamplerHandle& out_handle);
     [[nodiscard]] Status create_render_target(
         const RenderTargetDesc& desc,

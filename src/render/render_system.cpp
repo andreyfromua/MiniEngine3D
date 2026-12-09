@@ -520,6 +520,11 @@ public:
 struct TextureRecord {
     std::uint64_t bytes{0};
     unsigned int  gl_id{0};  // 0 = not uploaded
+    int           width{0};
+    int           height{0};
+    TextureFormat format{TextureFormat::RGBA8};
+    bool          generate_mips{false};
+    bool          srgb{false};
 };
 
 struct TargetRecord {
@@ -708,36 +713,50 @@ std::string dim_to_slot_name(const std::string& dim_name) {
     return "u_" + rest;
 }
 
-// Upload a CPU texture to GL.  Returns 0 on failure or empty pixels.
-unsigned int gl_upload_texture(const TextureDesc& desc) noexcept {
-    if (desc.pixels.empty()) { return 0; }
-    GLenum internal_format, base_format;
-    switch (desc.format) {
+// The formats CPU pixels can be uploaded in (HDR and depth formats can't).
+bool cpu_uploadable(TextureFormat format) noexcept {
+    return format == TextureFormat::RGBA8 || format == TextureFormat::RGBA8_SRGB
+        || format == TextureFormat::R8 || format == TextureFormat::RG8;
+}
+
+// GL internal and base formats for a CPU-uploadable format.
+bool gl_texture_formats(TextureFormat format, bool srgb, GLenum& internal_format, GLenum& base_format) noexcept {
+    switch (format) {
         case TextureFormat::RGBA8:
-            internal_format = desc.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
+            internal_format = srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
             base_format = GL_RGBA;
-            break;
+            return true;
         case TextureFormat::RGBA8_SRGB:
             internal_format = GL_SRGB8_ALPHA8;
             base_format = GL_RGBA;
-            break;
+            return true;
         case TextureFormat::R8:
             internal_format = GL_R8;
             base_format = GL_RED;
-            break;
+            return true;
         case TextureFormat::RG8:
             internal_format = GL_RG8;
             base_format = GL_RG;
-            break;
+            return true;
         default:
-            return 0;  // HDR / depth formats not supported via CPU upload path
+            return false;  // HDR / depth formats not supported via CPU upload path
     }
+}
+
+// Upload a CPU texture to GL.  Returns 0 on failure or empty pixels.
+unsigned int gl_upload_texture(const TextureDesc& desc) noexcept {
+    if (desc.pixels.empty()) { return 0; }
+    GLenum internal_format = 0;
+    GLenum base_format = 0;
+    if (!gl_texture_formats(desc.format, desc.srgb, internal_format, base_format)) { return 0; }
     unsigned int tex = 0;
     glGenTextures(1, &tex);
     if (tex == 0) { return 0; }
     glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);  // rows are tightly packed (R8 and RG8 rows needn't be 4-byte multiples)
     glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(internal_format),
         desc.width, desc.height, 0, base_format, GL_UNSIGNED_BYTE, desc.pixels.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     if (desc.generate_mips) {
         glGenerateMipmap(GL_TEXTURE_2D);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -2627,12 +2646,67 @@ Status RenderSystem::create_texture(const TextureDesc& desc, TextureHandle& out_
     Impl::ensure_slot(impl_->textures, out_handle.index);
     TextureRecord tr;
     tr.bytes = bytes;
+    tr.width = desc.width;
+    tr.height = desc.height;
+    tr.format = desc.format;
+    tr.generate_mips = desc.generate_mips;
+    tr.srgb = desc.srgb;
     if (impl_->gl_ready_ && !desc.pixels.empty()) {
         tr.gl_id = gl_upload_texture(desc);
     }
     impl_->textures[out_handle.index] = tr;
     impl_->texture_bytes += bytes;
     return Status::success();
+}
+
+Status RenderSystem::update_texture(TextureHandle texture, std::span<const std::uint8_t> pixels) {
+    if (!texture.is_valid() || !impl_->texture_pool.is_valid(texture) || texture.index >= impl_->textures.size()) {
+        return Status::failure(StatusCode::invalid_argument, "Invalid texture handle");
+    }
+    TextureRecord& tr = impl_->textures[texture.index];
+    if (!cpu_uploadable(tr.format)) {
+        return Status::failure(StatusCode::invalid_argument, "Texture format has no CPU pixel upload");
+    }
+    const std::uint64_t expected =
+        static_cast<std::uint64_t>(tr.width) * static_cast<std::uint64_t>(tr.height) * format_bpp(tr.format);
+    if (pixels.size() != expected) {
+        return Status::failure(StatusCode::invalid_argument,
+                               "Pixel data does not match the texture's size and format");
+    }
+    if (!impl_->gl_ready_) {
+        return Status::success();  // headless: validation only, as create_texture
+    }
+    if (tr.gl_id == 0) {  // created without pixels: the first update creates the GPU texture
+        TextureDesc desc;
+        desc.width = tr.width;
+        desc.height = tr.height;
+        desc.format = tr.format;
+        desc.generate_mips = tr.generate_mips;
+        desc.srgb = tr.srgb;
+        desc.pixels.assign(pixels.begin(), pixels.end());
+        tr.gl_id = gl_upload_texture(desc);
+        return tr.gl_id != 0 ? Status::success()
+                             : Status::failure(StatusCode::runtime_failure, "Texture upload failed");
+    }
+    GLenum internal_format = 0;
+    GLenum base_format = 0;
+    (void)gl_texture_formats(tr.format, tr.srgb, internal_format, base_format);
+    glBindTexture(GL_TEXTURE_2D, tr.gl_id);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tr.width, tr.height, base_format, GL_UNSIGNED_BYTE, pixels.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    if (tr.generate_mips) {
+        glGenerateMipmap(GL_TEXTURE_2D);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return Status::success();
+}
+
+std::uint64_t RenderSystem::native_texture_handle(TextureHandle texture) const noexcept {
+    if (!texture.is_valid() || !impl_->texture_pool.is_valid(texture) || texture.index >= impl_->textures.size()) {
+        return 0;
+    }
+    return impl_->textures[texture.index].gl_id;
 }
 
 Status RenderSystem::create_sampler(const SamplerDesc& desc, SamplerHandle& out_handle) {
